@@ -347,3 +347,282 @@ class PeerStore:
         with self._lock:
             self._purge(self.now())
             return [dict(d, linked=d["id"] in self._p) for d in self._disc.values()]
+
+
+# --- collegamento tra due PC (abbinamento) ---
+_PUB_RE = re.compile(r"^[0-9a-f]{%d}$" % (PUB_LEN * 2))
+_NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
+_MAC_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _port_ok(p):
+    return isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= 65535
+
+
+def _addr_ok(ip, port):
+    return isinstance(ip, str) and bool(ip) and _port_ok(port)
+
+
+def _parse_peer_msg(msg, want_port):
+    """Controlla un messaggio di abbinamento arrivato dall'altro PC: (id, nome, porta, pub, nonce) oppure None.
+    La pubblica torna in bytes non ancora verificata con valid_pub (lo fa chi chiama, contando l'errore)."""
+    if not isinstance(msg, dict):
+        return None
+    proto = msg.get("proto")
+    if not isinstance(proto, int) or isinstance(proto, bool) or proto != PROTO:
+        return None
+    pid, name, pub, nonce = msg.get("id"), msg.get("name"), msg.get("pub"), msg.get("nonce")
+    if not valid_id(pid) or not isinstance(name, str):
+        return None
+    if not (isinstance(pub, str) and _PUB_RE.match(pub) and isinstance(nonce, str) and _NONCE_RE.match(nonce)):
+        return None
+    port = msg.get("port")
+    if want_port and not _port_ok(port):
+        return None
+    return pid, safe_name(name) or "PC", port, bytes.fromhex(pub), bytes.fromhex(nonce)
+
+
+class Pairing:
+    """Un tentativo di collegamento alla volta, aperto dal clic su Collega e valido PAIR_WINDOW secondi.
+    Ruoli: il PC con l'ID maggiore manda /peer/hello ("send", B), l'altro aspetta ("wait", A).
+    Entrambi mostrano il codice di 6 cifre; il collegamento si salva (store.add) solo quando questo PC ha
+    approvato E l'altro ha confermato con il suo MAC. Prima di allora niente va su disco. Le chiavi private
+    vivono solo nel tentativo e spariscono con esso. Rifiuto, annullamento, scadenza, pubblica o conferma
+    non valide contano come fallimento: PAIR_FAILS in PAIR_FAIL_WINDOW s sospendono per PAIR_LOCK s.
+    Nessun metodo solleva eccezioni sui dati arrivati dall'altro PC."""
+
+    def __init__(self, store, me_id, me_name, now=time.time, port=None):
+        self.store, self.me_id, self.me_name, self.port = store, me_id, me_name, port
+        self._now = now
+        self._lock = threading.RLock()
+        self._att = None           # tentativo in corso (dict) o None
+        self._fails = []           # istanti dei fallimenti recenti
+        self._locked_until = 0
+
+    # --- interni (da chiamare con self._lock preso) ---
+    def _tick(self):
+        t = self._now()
+        if self._locked_until and t >= self._locked_until:
+            self._locked_until = 0
+        if self._att is not None and t > self._att["until"]:
+            self._att = None
+            self._fail()
+
+    def _fail(self):
+        t = self._now()
+        self._fails = [f for f in self._fails if t - f <= PAIR_FAIL_WINDOW] + [t]
+        if len(self._fails) >= PAIR_FAILS:
+            self._locked_until = t + PAIR_LOCK
+            self._fails = []
+            self._att = None
+
+    @staticmethod
+    def _mac(att, mine):
+        """MAC di conferma del ruolo di questo PC (mine=True) o dell'altro: A e B hanno MAC diversi,
+        cosi' la conferma di un PC rimandata a lui stesso non vale."""
+        a_is_me = att["role"] == "wait"
+        role = b"A" if a_is_me == mine else b"B"
+        return hmac.new(att["key"], b"confirm" + role + att["tr"], hashlib.sha256).hexdigest()
+
+    def _finish(self):
+        """Entrambe le approvazioni presenti: chiude il tentativo e restituisce i dati da salvare."""
+        att, self._att = self._att, None
+        return (att["target"], att["peer_name"], att["ip"], att["port"], att["key"])
+
+    def _store(self, rec):
+        """Fuori dal lock: store.add chiama on_change, che potrebbe passare dal thread della finestra."""
+        try:
+            self.store.add(*rec)
+            return True
+        except (ValueError, OSError):
+            with self._lock:
+                self._fail()
+            return False
+
+    # --- stato ---
+    def locked(self):
+        """Istante in cui finisce la sospensione, o 0."""
+        with self._lock:
+            self._tick()
+            return self._locked_until
+
+    def fails(self):
+        with self._lock:
+            t = self._now()
+            return len([f for f in self._fails if t - f <= PAIR_FAIL_WINDOW])
+
+    def resume(self):
+        """Riprendi: toglie la sospensione e azzera i fallimenti."""
+        with self._lock:
+            self._locked_until = 0
+            self._fails = []
+
+    def state(self):
+        with self._lock:
+            self._tick()
+            a = self._att
+            if a is None:
+                return None
+            return {"target": a["target"], "role": a["role"], "sas": a["sas"], "mine_ok": a["mine_ok"],
+                    "peer_ok": a["peer_ok"], "until": a["until"]}
+
+    def pending_key(self, peer_id):
+        """Chiave del tentativo in corso con peer_id (per verificare /peer/confirm e /peer/cancel firmati)."""
+        with self._lock:
+            self._tick()
+            a = self._att
+            if a is None or a["target"] != peer_id or a["key"] is None:
+                return None
+            return a["key"]
+
+    def expire(self):
+        with self._lock:
+            self._tick()
+
+    # --- azioni dell'utente ---
+    def open(self, target_id, ip=None, port=None):
+        """Clic su Collega accanto a target_id. ip/port = dove si trova (dalla ricerca): servono al lato "send"
+        per salvare l'indirizzo. Torna "send", "wait", "locked", o None se l'ID non e' valido."""
+        if not valid_id(target_id) or target_id == self.me_id:
+            return None
+        with self._lock:
+            self._tick()
+            if self._locked_until:
+                return "locked"
+            a = self._att
+            if a is not None and a["target"] == target_id:
+                if a["role"] == "send" and _addr_ok(ip, port):
+                    a["ip"], a["port"] = ip, port
+                return a["role"]
+            role = "send" if self.me_id > target_id else "wait"
+            have = role == "send" and _addr_ok(ip, port)
+            self._att = {"target": target_id, "role": role, "until": self._now() + PAIR_WINDOW,
+                         "ip": ip if have else None, "port": port if have else None, "peer_name": "PC",
+                         "priv": None, "pub": None, "nonce": None, "peer_pub": None, "peer_nonce": None,
+                         "key": None, "tr": None, "sas": None, "mine_ok": False, "peer_ok": False, "reply": None}
+            return role
+
+    def refuse(self):
+        """Rifiuta (o annulla) il tentativo in corso. True se ce n'era uno."""
+        with self._lock:
+            self._tick()
+            if self._att is None:
+                return False
+            self._att = None
+            self._fail()
+            return True
+
+    def approve(self):
+        """Il codice coincide: approvazione locale. Torna il MAC di conferma (hex) da mandare all'altro PC
+        con /peer/confirm, o None se non c'e' ancora una chiave. Se l'altro aveva gia' confermato, salva."""
+        with self._lock:
+            self._tick()
+            a = self._att
+            if a is None or a["key"] is None:
+                return None
+            a["mine_ok"] = True
+            mac = self._mac(a, True)
+            rec = self._finish() if a["peer_ok"] else None
+        if rec is not None:
+            self._store(rec)
+        return mac
+
+    # --- lato B (manda hello) ---
+    def make_hello(self):
+        """Messaggio /peer/hello da mandare all'altro PC; sempre lo stesso per tutto il tentativo."""
+        with self._lock:
+            self._tick()
+            a = self._att
+            if a is None or a["role"] != "send" or not _port_ok(self.port):
+                return None
+            if a["pub"] is None:
+                a["priv"], a["pub"] = keypair()
+                a["nonce"] = secrets.token_bytes(16)
+            return {"proto": PROTO, "id": self.me_id, "name": safe_name(self.me_name) or "PC",
+                    "port": self.port, "pub": a["pub"].hex(), "nonce": a["nonce"].hex()}
+
+    def on_hello_reply(self, reply):
+        """Risposta di A a /peer/hello: ricava la chiave e torna il codice di 6 cifre, o None."""
+        with self._lock:
+            self._tick()
+            a = self._att
+            if a is None or a["role"] != "send" or a["pub"] is None:
+                return None
+            p = _parse_peer_msg(reply, False)
+            if p is None or p[0] != a["target"]:
+                return None
+            pid, name, _port, pub, nonce = p
+            if a["key"] is not None:            # risposta ripetuta: vale solo se identica
+                return a["sas"] if (pub, nonce) == (a["peer_pub"], a["peer_nonce"]) else None
+            if not valid_pub(pub):
+                self._fail()
+                return None
+            sh = shared(a["priv"], pub)
+            a["priv"] = None
+            a["key"] = derive_key(sh, pid, self.me_id, nonce, a["nonce"])
+            a["tr"] = transcript(pid, self.me_id, pub, a["pub"], nonce, a["nonce"])
+            a["sas"] = sas(a["key"], a["tr"])
+            a["peer_pub"], a["peer_nonce"], a["peer_name"] = pub, nonce, name
+            return a["sas"]
+
+    # --- lato A (riceve hello) ---
+    def on_hello(self, msg, ip):
+        """/peer/hello da ip. Solo con la finestra aperta verso l'ID del mittente: torna la risposta, o None (403)."""
+        with self._lock:
+            self._tick()
+            a = self._att
+            if a is None or a["role"] != "wait" or not isinstance(msg, dict) or msg.get("id") != a["target"]:
+                return None
+            p = _parse_peer_msg(msg, True)
+            if p is None or not isinstance(ip, str) or not ip:
+                self._fail()
+                return None
+            pid, name, port, pub, nonce = p
+            if a["key"] is not None:            # hello ripetuto: stessa risposta; un hello diverso no
+                same = (pub, nonce, ip, port) == (a["peer_pub"], a["peer_nonce"], a["ip"], a["port"])
+                return dict(a["reply"]) if same else None
+            if not valid_pub(pub):
+                self._fail()
+                return None
+            priv, mypub = keypair()
+            mynonce = secrets.token_bytes(16)
+            sh = shared(priv, pub)
+            del priv
+            a["key"] = derive_key(sh, self.me_id, pid, mynonce, nonce)
+            a["tr"] = transcript(self.me_id, pid, mypub, pub, mynonce, nonce)
+            a["sas"] = sas(a["key"], a["tr"])
+            a["peer_pub"], a["peer_nonce"], a["peer_name"], a["ip"], a["port"] = pub, nonce, name, ip, port
+            a["reply"] = {"proto": PROTO, "id": self.me_id, "name": safe_name(self.me_name) or "PC",
+                          "pub": mypub.hex(), "nonce": mynonce.hex()}
+            return dict(a["reply"])
+
+    # --- dall'altro PC (richieste gia' verificate con pending_key) ---
+    def on_confirm(self, peer_id, mac):
+        """Conferma dell'altro PC (MAC del SUO ruolo). True se valida; se anche questo PC ha approvato salva il
+        collegamento. Un MAC sbagliato chiude il tentativo e conta come fallimento."""
+        with self._lock:
+            self._tick()
+            a = self._att
+            if a is None or a["target"] != peer_id or a["key"] is None:
+                return False
+            good = isinstance(mac, str) and bool(_MAC_RE.match(mac)) and \
+                hmac.compare_digest(self._mac(a, False), mac)
+            if not good:
+                self._att = None
+                self._fail()
+                return False
+            a["peer_ok"] = True
+            rec = self._finish() if a["mine_ok"] else None
+        if rec is not None:
+            return self._store(rec)
+        return True
+
+    def on_cancel(self, peer_id):
+        """L'altro PC ha rifiutato o annullato. True se il tentativo era con lui."""
+        with self._lock:
+            self._tick()
+            if self._att is None or self._att["target"] != peer_id:
+                return False
+            self._att = None
+            self._fail()
+            return True
