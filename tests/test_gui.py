@@ -118,6 +118,16 @@ class PeerRowsViewTest(unittest.TestCase):
     def test_empty(self):
         self.assertEqual(gui.peer_rows_view([], None, 1000), [])
 
+    def test_no_collega_anywhere_while_pairing(self):
+        """I5a: one attempt at a time - Collega would silently replace it, so it is hidden on every row."""
+        rows = [_row(), _row(i="b" * 32, name="Altro"), _row(i="c" * 32, name="Terzo", linked=True)]
+        for st in (_st(), _st(sas=None), _st(mine_ok=True), _st(target="d" * 32)):
+            v = gui.peer_rows_view(rows, st, 1000)
+            self.assertNotIn("Collega", [a for p in v for a in _acts(p)], st)
+            self.assertIn("Scollega", _acts(v[-1]))
+        v = gui.peer_rows_view(rows, None, 1000)
+        self.assertEqual([_acts(p) for p in v], [["Collega"], ["Collega"], ["Scollega"]])
+
 
 
 A_ID, B_ID = "a" * 32, "b" * 32

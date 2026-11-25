@@ -128,7 +128,7 @@ della tastiera. Tutta la difesa serve a che **solo il tablet** abbia il token e 
 ### Controlli in atto
 | Livello | Controllo | Dove |
 |---|---|---|
-| Rete | Firewall di Windows: porta 8765 aperta **solo** alla rete dell'hotspot (/28, es. 172.20.10.0/28) e **solo** per il Python di TabDeck. TabDeck controlla la regola in sola lettura (§3c). | regola "TabDeck (TCP 8765, hotspot)"; `firewall.py` |
+| Rete | Firewall di Windows: porta 8765 aperta **solo** alla rete dell'hotspot (/28, es. 172.20.10.0/28) e **solo** per il Python di TabDeck. TabDeck controlla la regola in sola lettura (§3c). | regole "TabDeck (TCP 8765, hotspot)" (pythonw.exe) e "TabDeck (TCP 8765, hotspot, console)" (python.exe); `firewall.py` |
 | Rete | Il server ascolta **solo sulla rete dell'hotspot** (`ALLOWED_NETS`); su altri Wi-Fi resta chiuso. | `main()` |
 | Accesso | Token casuale (`secrets.token_urlsafe(18)`, 24 caratteri) richiesto su **ogni** richiesta; confronto a tempo costante (`hmac.compare_digest`). | `Handler._token_ok` |
 | Accesso | Cookie `HttpOnly` + `SameSite=Strict`: altri siti aperti sul tablet non possono usarlo (per questo l'arrivo da un altro PC passa dalla pagina di rimbalzo, §3c). | `do_GET "/"` |
@@ -167,8 +167,9 @@ come sul PC originale (hotspot `172.20.10.`, porta 8765, adb cercato nei posti s
 Passi, ognuno con "cosa / perche'" e conferma `[S/N]`: copia in una cartella stabile + `Unblock-File`
 (Mark-of-the-Web) -> Python >= 3.10 (lo stub dello Store conta come assente; winget, poi PATH riletto dal
 registro) -> rete di casa (`Get-NetIPConfiguration` con gateway; prefisso per ottetti interi) -> se la rete
-e' Pubblica, proposta di renderla Privata -> regola firewall `TabDeck (TCP <porta>, rete locale)`
-(RemoteAddress = la sottorete, profili Private+Domain, Program = pythonw.exe, lo stesso del collegamento di avvio) -> collegamento in
+e' Pubblica, proposta di renderla Privata -> regole firewall `TabDeck (TCP <porta>, rete locale)` (Program = pythonw.exe, lo
+stesso del collegamento di avvio) e `TabDeck (TCP <porta>, rete locale, console)` (Program = python.exe della stessa installazione,
+quello di `tabdeck.bat`), entrambe con RemoteAddress = la sottorete e profili Private+Domain -> collegamento in
 Esecuzione automatica -> avvio + pagina `/pair`. I comandi da amministratore passano da UNA sola
 elevazione (`-EncodedCommand`). `-DryRun` stampa le azioni senza farle. In disinstallazione `data/` si
 cancella solo scrivendo `CANCELLA`. Il file e' solo ASCII (PowerShell 5.1 legge i file senza BOM come ANSI)
@@ -335,6 +336,11 @@ un PC non collegato sparisce dall'elenco dopo 3 minuti senza risposte. Niente br
   biglietto se ne va (`_merge_home`, solo se in attesa o appena creata) e `(via, ref)` diventa un **alias** dell'ID di casa;
   la prova e' il possesso della credenziale di B piu' un biglietto valido. Poi: approvato -> pagina con cookie `td` e `tdd` (l'ID **di B**),
   `local` e scheda iniettati; non approvato -> pagina d'attesa con il codice, **senza token** (entra solo se approvato).
+  Senza token la pagina d'attesa chiede lo stesso `/devstate`: per un ID in attesa da un altro PC (`_via_wait`) risponde
+  `DeviceStore.via_state` (solo stato e codice di quell'ID; il possesso dell'ID e' la prova; una richiesta scaduta torna con un
+  codice nuovo), quindi codice nuovo, rifiutato e sospeso si vedono anche senza token.
+- **Di nuovo dallo stesso PC**: `admit_via` su un dispositivo gia' noto aggiorna solo IP, User-Agent, ultimo accesso e `via`/`ref`;
+  il nome dato con Rinomina e la data d'aggiunta restano.
   Un biglietto non valido ricade nel controllo normale (come un token sbagliato).
 - **Nomi e opzioni da fuori** (`safe_name`: solo caratteri stampabili, 40 al massimo; `clean_local`: solo chiavi `fs, kbpos, kbtype,
   kb, mb, fling` con valori ammessi). I dati per la pagina (`__PCS__`, `__PCNAME__`, `__LOCALIN__`) passano da `js_json` (`< > &`, U+2028/9
@@ -345,7 +351,8 @@ un PC non collegato sparisce dall'elenco dopo 3 minuti senza risposte. Niente br
 - Con la finestra su **Schema**, un thread (`schema`) fa `GET /peer/status` firmato a ogni PC collegato ogni 5 s (`SCHEMA_POLL_S`), in
   parallelo, mai nel thread di Tk. La finestra legge i risultati con `_App.schema_data()` (nessuna rete); chiamarla e' anche il
   segnale "lo Schema e' guardato" (10 s) e sveglia subito il thread.
-- Risposta piu' vecchia di 15 s o ultimo giro fallito = PC "non raggiungibile" (rosso, i suoi dispositivi grigi). Appena si torna a
+- Risposta piu' vecchia di 15 s o ultimo giro fallito = PC "non raggiungibile" (casella grigia, linea del collegamento rossa, i suoi
+  dispositivi grigi). Appena si torna a
   guardare lo Schema il PC e' "verifica..." (grigio) finche' non arriva un giro nuovo.
 - Lo stesso dispositivo qui e li' si riconosce per il `ref` (`match_devices`: il suo `dev_tag`, o `via`/`ref`, o l'alias). Sta sotto il
   PC dove e' stato attivo per ultimo (visto da meno di 10 s), altrimenti sotto la sua casa; la linea tratteggiata va agli altri PC dove e' approvato.
@@ -356,14 +363,17 @@ un PC non collegato sparisce dall'elenco dopo 3 minuti senza risposte. Niente br
 ### Firewall (controllo in sola lettura)
 - `firewall.read_rules()` lancia PowerShell con **soli** comandi `Get-*` (`Get-NetFirewallRule -DisplayName 'TabDeck*'` e i filtri), timeout 15 s;
   una volta all'avvio e quando si preme **Ricontrolla** (`firewall_recheck`). Se non riesce a leggere non dice nulla (nessun falso allarme).
-- `firewall.check(regole, porta, python, rete)` -> `missing`, `disabled`, `wide` (indirizzi remoti fuori dalla rete: la /28 sull'hotspot,
-  `subnet_for`, /24 altrove), `noprogram`, `program_mismatch` (rispetto a `python_path`: `data/python.txt`, altrimenti l'interprete in uso,
-  con `python.exe` -> `pythonw.exe`), `duplicate`. Un banner nella finestra elenca i problemi.
+- `firewall.check(regole, porta, programmi, rete, in_uso)` -> `missing`, `disabled`, `wide` (indirizzi remoti fuori dalla rete: la /28 sull'hotspot,
+  `subnet_for`, /24 altrove), `noprogram`, `program_mismatch` (rispetto ai Python di TabDeck: da `data/python.txt`, altrimenti dall'interprete in uso,
+  `python.exe` e `pythonw.exe` della stessa installazione: `python_programs`), anche quando l'interprete **in uso** (`sys.executable`)
+  non e' coperto da nessuna regola attiva (es. solo pythonw.exe e TabDeck avviato da `tabdeck.bat`), `duplicate` (piu' regole, tranne
+  esattamente la coppia pythonw.exe + python.exe). Un banner nella finestra elenca i problemi.
 - `fix_command()` e' una riga PowerShell da **copiare** (**Copia comando**) ed eseguire a mano come amministratore: toglie tutte le regole
-  `TabDeck*` (anche la vecchia "TabDeck (TCP 8765, solo tablet)") e crea `TabDeck (TCP <porta>, hotspot)`: TCP, porta, rete, profilo
-  della regola attuale (altrimenti Public sull'hotspot, Private altrove), `-Program` = Python di TabDeck. TabDeck non esegue mai il comando.
+  `TabDeck*` (anche la vecchia "TabDeck (TCP 8765, solo tablet)") e crea `TabDeck (TCP <porta>, hotspot)` per pythonw.exe e
+  `TabDeck (TCP <porta>, hotspot, console)` per python.exe: TCP, porta, rete, profilo della regola attuale (altrimenti Public
+  sull'hotspot, Private altrove), `-Program` = il Python di TabDeck. TabDeck non esegue mai il comando.
   Gli apici tipografici nel percorso sono raddoppiati (PowerShell li tratta come delimitatori).
-- Limiti noti: intervalli di porte non riconosciuti; la regola per `pythonw.exe` non copre un avvio con `python.exe` da console.
+- Limiti noti: intervalli di porte non riconosciuti.
 
 ### Limiti di sicurezza (onesti)
 - **HTTP in chiaro**: chi ha la password dell'hotspot e sa catturare il traffico legge il traffico dispositivo-PC (token compresi) e

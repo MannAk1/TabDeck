@@ -162,6 +162,7 @@ function Summary {
 $cfg = Read-Config
 if ($Port -eq 0) { $Port = if ($cfg -and $cfg.port) { [int]$cfg.port } else { 8765 } }
 $RuleName = "TabDeck (TCP $Port, rete locale)"
+$RuleNameConsole = "TabDeck (TCP $Port, rete locale, console)"
 
 Write-Host ""
 Write-Host "  TabDeck - $(if ($Uninstall) { 'disinstallazione' } else { 'installazione' }) guidata" -ForegroundColor Cyan
@@ -276,15 +277,23 @@ if (Ask "Scegliere la rete di casa" @("Rete trovata: '$($net.name)' (scheda: $($
 } else { Skip "rete di casa (rilancia installa.bat quando sei sulla rete giusta)" }
 
 # ---------------------------------------------------------------- 3. firewall
-# il Python che fara' partire TabDeck: la regola vale SOLO per lui (pythonw.exe, lo stesso del collegamento di avvio)
+# il Python che fara' partire TabDeck: le regole valgono SOLO per lui: pythonw.exe (lo stesso del collegamento di
+# avvio) e python.exe della stessa installazione (tabdeck.bat, con la console)
 $fwProg = Get-PythonW $(if ($py) { $py.exe } else { $null })
+$fwCon = if ($py) { Join-Path (Split-Path $fwProg) "python.exe" } else { $null }
+if ($fwCon -and ((-not (Test-Path $fwCon)) -or ($fwCon -eq $fwProg))) { $fwCon = $null }
 # PowerShell chiude '...' anche con le virgolette tipografiche (U+2018 U+2019 U+201A U+201B): si raddoppiano tutte
 $fwQuotes = "['" + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + "]"
 $fwProgQ = $fwProg -replace $fwQuotes, '$0$0'
-$fwAsked = Ask "Aprire TabDeck al telefono (firewall)" @("Creo la regola del firewall '$RuleName':", "connessioni in arrivo sulla porta TCP $Port, SOLO dalla rete $($net.net), SOLO su reti private, SOLO per il Python di TabDeck ($fwProg).", "Tolgo prima le regole di TabDeck gia' presenti (nome 'TabDeck*'), anche vecchie; le altre non le tocco.", "Windows chiedera' il permesso di amministratore.") @("Senza questa regola Windows blocca il telefono.", "Anche con la porta aperta, ogni richiesta deve avere la chiave segreta di TabDeck.")
+$fwProgs = if ($fwCon) { "$fwProg e $fwCon" } else { $fwProg }
+$fwAsked = Ask "Aprire TabDeck al telefono (firewall)" @("Creo la regola del firewall '$RuleName'$(if ($fwCon) { " (e '$RuleNameConsole' per la console)" }):", "connessioni in arrivo sulla porta TCP $Port, SOLO dalla rete $($net.net), SOLO su reti private, SOLO per il Python di TabDeck ($fwProgs).", "Tolgo prima le regole di TabDeck gia' presenti (nome 'TabDeck*'), anche vecchie; le altre non le tocco.", "Windows chiedera' il permesso di amministratore.") @("Senza questa regola Windows blocca il telefono.", "Anche con la porta aperta, ogni richiesta deve avere la chiave segreta di TabDeck.")
 if ($fwAsked) {
     $admin += "Remove-NetFirewallRule -DisplayName 'TabDeck*' -ErrorAction SilentlyContinue"
     $admin += "New-NetFirewallRule -DisplayName '$RuleName' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress '$($net.net)' -Profile Private,Domain -Program '$fwProgQ' | Out-Null"
+    if ($fwCon) {
+        $fwConQ = $fwCon -replace $fwQuotes, '$0$0'
+        $admin += "New-NetFirewallRule -DisplayName '$RuleNameConsole' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress '$($net.net)' -Profile Private,Domain -Program '$fwConQ' | Out-Null"
+    }
 }
 if ($admin.Count -gt 0) {
     $ok = $true

@@ -19,7 +19,7 @@ REFUSE_BLOCK = 600         # Rifiuta: IP e ID bloccati 10 minuti
 LOCK_WINDOW, LOCK_COUNT, LOCK_TIME = 600, 3, 1800   # 3 rifiuti in 10 minuti -> richieste sospese 30 minuti
 LAST_FLUSH = 60            # "visto alle" si salva al massimo ogni 60 s
 
-_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_ID_RE = re.compile(r"^[0-9a-f]{32}\Z")   # \Z: niente "\n" finale
 
 
 def new_id():
@@ -165,6 +165,17 @@ class DeviceStore:
                 p["via"] = p["ref"] = None
             return "pending", dev_id
 
+    def via_state(self, dev_id, ip):
+        """Per la pagina d'attesa di chi e' arrivato da un altro PC (senza token): (stato, codice) se dev_id e' in
+        attesa da li', altrimenti None. Possedere l'ID e' la prova; una richiesta scaduta torna con un codice nuovo."""
+        with self._lock:
+            w = self._via_wait.get(dev_id) if valid_id(dev_id) else None
+            if w is None or dev_id in self._dev:
+                return None
+            st = self._wait_via(dev_id, ip, w, self.now())
+            p = self._pending_of(dev_id)[1] if st == "pending" else None
+            return st, (p["code"] if p else None)
+
     def _wait_via(self, dev_id, ip, w, t):
         """Stato di un ID di _via_wait: la sua richiesta (ricreata con un codice nuovo se e' scaduta)."""
         self._purge(t)
@@ -266,6 +277,11 @@ class DeviceStore:
                 return dev_id             # ritrovato con un alias: resta il dispositivo di questo PC, com'e'
             for pip in [p for p, x in self._pend.items() if x["id"] == dev_id]:
                 del self._pend[pip]
+            if d is not None:             # gia' qui: restano il nome dato con Rinomina e la data d'aggiunta
+                self._via_wait.pop(dev_id, None)
+                d.update(ip=ip, ua=(ua or "")[:200], last=self.now(), via=via, ref=ref)
+                self._changed()
+                return dev_id
             self._add(dev_id, name, ua, ip, self.now(), via, ref)
             self._changed()
             return dev_id

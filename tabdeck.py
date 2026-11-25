@@ -400,7 +400,7 @@ for _d in (DATA_DIR, CACHE_DIR):
     os.makedirs(_d, exist_ok=True)
 TOKEN_FILE = os.path.join(DATA_DIR, "token.txt")
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
-_NET_RE = re.compile(r"^\d{1,3}\.(\d{1,3}\.){0,2}$")
+_NET_RE = re.compile(r"^\d{1,3}\.(\d{1,3}\.){0,2}\Z")
 
 
 def load_config(path):
@@ -428,7 +428,7 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 SETTINGS_CHOICES = {"input": ("wasd", "arrows"), "pos": ("left", "right", "top", "bottom"), "pad": ("med", "slow", "fast"), "remap": ("off", "on"),
                     "theme": ("hd", "notte", "discord", "term", "rosso", "oled"), "updchk": ("on", "off")}   # remap: beta, spento di default
 ICON_DIR = os.path.join(ASSETS_DIR, "hd2_icons")
-ICON_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+ICON_RE = re.compile(r"^[a-z0-9_]{1,40}\Z")
 LOADOUT_MAX = 4
 COOLDOWN_FILE = os.path.join(DATA_DIR, "hd2_cooldowns.json")
 SYNC_DEBUG_DIR = os.path.join(CACHE_DIR, "hd2_sync_debug")
@@ -506,7 +506,7 @@ KEY_PRETTY = {"CTRL": "Ctrl", "SHIFT": "Shift", "ALT": "Alt", "WIN": "Win", "ESC
 
 def key_spec_ok(k):
     """Scorciatoia valida: nome 1-24 caratteri, modificatori (una volta ciascuno) e poi un solo tasto."""
-    if not isinstance(k, dict) or not re.match(r"^k_[0-9a-f]{8}$", str(k.get("id", ""))):
+    if not isinstance(k, dict) or not re.match(r"^k_[0-9a-f]{8}\Z", str(k.get("id", ""))):
         return False
     label, keys = str(k.get("label", "")).strip(), k.get("keys")
     if not 1 <= len(label) <= 24 or not isinstance(keys, list) or not 1 <= len(keys) <= 5:
@@ -547,7 +547,7 @@ def _exe_label(path):
     return n[:1].upper() + n[1:]
 
 
-AUMID_RE = re.compile(r"^[\w.\-]+![\w.\-]+$")
+AUMID_RE = re.compile(r"^[\w.\-]+![\w.\-]+\Z")
 
 
 def _spec_ok(spec):
@@ -3518,7 +3518,7 @@ UPD_LOCK = threading.Lock()
 
 
 def parse_version(s):
-    m = re.match(r"^v?(\d{1,4})\.(\d{1,4})\.(\d{1,4})$", s or "")
+    m = re.match(r"^v?(\d{1,4})\.(\d{1,4})\.(\d{1,4})\Z", s or "")
     return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
 
 
@@ -4005,6 +4005,12 @@ class Handler(BaseHTTPRequestHandler):
             if self._arrive(tk, (q.get("d") or [""])[0]):
                 return
             # biglietto scaduto, gia' usato o d'altri: come un token sbagliato (un ID approvato entra lo stesso)
+        if u.path == "/devstate" and DEVICES is not None:
+            # pagina d'attesa di chi e' arrivato da un altro PC senza fiducia: non ha il token, l'ID basta (solo
+            # il SUO stato e codice; una richiesta scaduta torna con un codice nuovo)
+            vs = DEVICES.via_state(self._dev_id(), self.client_address[0])
+            if vs is not None:
+                return self._send(200, json.dumps({"state": vs[0], "code": vs[1]}), "application/json")
         st, dev = self._auth(q, create=u.path in ("/", "/devstate"))
         if st == "bad":
             if u.path == "/":   # link vecchio o senza cookie: la pagina prova l'ID salvato nel browser (app iOS)
@@ -4029,7 +4035,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(web_manifest(self.server.token)), "application/manifest+json")
         if u.path.startswith("/appicon/") and u.path.endswith(".png"):
             key = u.path[len("/appicon/"):-len(".png")]
-            data = app_icon(key) if re.match(r"^[0-9a-f]{16}$", key) else None
+            data = app_icon(key) if re.match(r"^[0-9a-f]{16}\Z", key) else None
             if data is None:
                 return self._send(404, "404")
             return self._send(200, data, "image/png", {"Cache-Control": "private, max-age=86400"})
@@ -4073,7 +4079,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"st": DISCORD.state(), "vc": DISCORD.vc_state()}), "application/json")
         if u.path in ("/dcguilds", "/dcch"):
             gid = (q.get("g") or [""])[0]
-            if u.path == "/dcch" and not re.match(r"^\d{5,25}$", gid):
+            if u.path == "/dcch" and not re.match(r"^\d{5,25}\Z", gid):
                 return self._send(400, "server non valido")
             try:
                 data = DISCORD.guilds() if u.path == "/dcguilds" else DISCORD.channels(gid)
@@ -4340,7 +4346,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/discord" and (form.get("a") or [""])[0] in ("join", "leave", "uvol", "umute"):
             act = form["a"][0]
             c, uid, v = (form.get("c") or [""])[0], (form.get("u") or [""])[0], (form.get("v") or [""])[0]
-            idre = re.compile(r"^\d{5,25}$")
+            idre = re.compile(r"^\d{5,25}\Z")
             try:
                 if act == "join":
                     if not idre.match(c):
@@ -4393,7 +4399,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/appvol":
             key = (form.get("k") or [""])[0]
             level, mute = (form.get("vol") or [None])[0], (form.get("mute") or [None])[0]
-            if not (key == "system" or re.match(r"^[0-9a-f]{16}$", key)) or mute not in (None, "0", "1"):
+            if not (key == "system" or re.match(r"^[0-9a-f]{16}\Z", key)) or mute not in (None, "0", "1"):
                 return self._send(400, "richiesta non valida")
             try:
                 level = None if level is None else max(0, min(100, int(level)))
@@ -4675,9 +4681,9 @@ RESP_CHECK = peers.SigCheck(time.time)    # firme delle risposte dell'altro PC
 PEER_UNLINKED = set()      # PC che dicono di non conoscerci (403 non firmato): solo un segno, mai si cancella la chiave
 LOCAL_OK = {"fs": ("on", "off"), "kbpos": ("left", "right", "top", "bottom"), "kbtype": ("full", "std", "ess"),
             "kb": ("on", "off"), "mb": ("right", "left", "top", "bottom"), "fling": ("on", "off")}
-_TS_RE = re.compile(r"^\d{1,12}$")
-_SIG_RE = re.compile(r"^[0-9a-f]{64}$")
-_TK_RE = re.compile(r"^[0-9a-f]{32}$")     # biglietto di passaggio (peers.Tickets)
+_TS_RE = re.compile(r"^[0-9]{1,12}\Z")     # \Z (non $): niente "\n" finale
+_SIG_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_TK_RE = re.compile(r"^[0-9a-f]{32}\Z")     # biglietto di passaggio (peers.Tickets)
 # rimbalzo di /?tk= (il biglietto, gia' controllato: 32 esadecimali, va nello script cosi' com'e')
 BOUNCE_HTML = ('<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
                '<title>TabDeck</title></head><body style="background:#0a0b08"><script>(function () {'
@@ -5219,9 +5225,9 @@ def firewall_check():
         if rules is None:
             FIREWALL["result"] = None
             return
-        py = firewall.python_path(DATA_DIR, sys.executable)
-        issues = firewall.check(rules, PORT, py, subnet)
-        fix = firewall.fix_command(PORT, py, firewall.pick_profile(rules, PORT, subnet), subnet)
+        progs = firewall.python_programs(DATA_DIR, sys.executable)     # pythonw.exe e python.exe (tabdeck.bat)
+        issues = firewall.check(rules, PORT, progs, subnet, sys.executable)
+        fix = firewall.fix_command(PORT, progs, firewall.pick_profile(rules, PORT, subnet), subnet)
         FIREWALL["result"] = {"issues": issues, "fix": fix}
     except Exception as e:
         print("firewall: %s" % type(e).__name__)

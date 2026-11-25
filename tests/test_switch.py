@@ -253,6 +253,20 @@ class SwitchTest(unittest.TestCase):
         st, page, cookies = self.req("GET", "/?tk=%s&h=1" % tk)       # il biglietto vale ancora
         self.assertEqual((st, self.cookie(cookies, "tdd")), (200, dev))
 
+    def test_tk_with_trailing_newline_rejected(self):
+        """M6: '$' would accept a trailing newline (and put it into the bounce script)."""
+        for tk in ("ab" * 16 + "%0A", "ab" * 16 + "%0D%0A"):
+            st, page, _c = self.req("GET", "/?tk=" + tk)
+            self.assertEqual(st, 403, tk)
+            self.assertNotIn("&h=1", page)                  # not the bounce page
+        nl = "\n"
+        self.assertIsNone(tabdeck._TK_RE.match("ab" * 16 + nl))
+        self.assertIsNone(tabdeck._SIG_RE.match("ab" * 32 + nl))
+        self.assertIsNone(tabdeck._TS_RE.match("1700000000" + nl))
+        self.assertFalse(devices.valid_id("ab" * 16 + nl))
+        self.assertFalse(peers.valid_id("ab" * 16 + nl))
+        self.assertTrue(devices.valid_id("ab" * 16) and peers.valid_id("ab" * 16))
+
     def test_bounce_with_invalid_tk_gets_recover_page(self):
         for t in ("zz", "%3C/script%3E", "CD" * 16, "cd" * 16 + "0"):
             st, page, _c = self.req("GET", "/?tk=" + t)
@@ -323,6 +337,38 @@ class SwitchTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertNotIn('class="pending"', page)
         self.assertEqual(self.store.find_via(B_ID, REF), pend)
+
+    def test_trust_off_wait_page_devstate_without_token(self):
+        """I3: the arrival wait page has no token; /devstate answers for an id waiting from another PC."""
+        key = self.link()
+        st, page, cookies = self.req("GET", "/?h=1&tk=" + self.b_ticket(key))
+        pend = self.cookie(cookies, "tdd")
+        code = self.store.pending()[0]["code"]
+        st, data, _c = self.req("GET", "/devstate", {"Cookie": "tdd=" + pend})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(data), {"state": "pending", "code": code})
+        self.assertNotIn(TOKEN, data)
+        st, data, _c = self.req("GET", "/devstate", {"X-Device": pend})          # localStorage id works too
+        self.assertEqual(json.loads(data)["state"], "pending")
+        # the request expires: a new one with a new code (same id, still not approved)
+        real = self.store.now
+        self.store.now = lambda: real() + devices.PENDING_TTL + 5
+        st, data, _c = self.req("GET", "/devstate", {"Cookie": "tdd=" + pend})
+        s = json.loads(data)
+        self.assertEqual(s["state"], "pending")
+        self.assertEqual([p["id"] for p in self.store.pending()], [pend])
+        self.assertEqual(s["code"], self.store.pending()[0]["code"])
+        self.assertFalse(self.store.is_approved(pend))
+        # refused: shown as refused, no code
+        self.store.refuse(pend)
+        st, data, _c = self.req("GET", "/devstate", {"Cookie": "tdd=" + pend})
+        self.assertEqual((st, json.loads(data)), (200, {"state": "refused", "code": None}))
+
+    def test_devstate_without_token_unknown_id_still_403(self):
+        for h in ({}, {"Cookie": "tdd=" + devices.new_id()}, {"X-Device": "ab" * 15}):
+            self.assertEqual(self.req("GET", "/devstate", h)[0], 403, h)
+        _st, local = self.store.access(None, "127.0.0.9", UA)          # local pending device: token still needed
+        self.assertEqual(self.req("GET", "/devstate", {"Cookie": "tdd=" + local})[0], 403)
 
     def test_tk_failed_but_approved_cookie_gets_page(self):
         dev = self.approved_dev()
@@ -512,6 +558,23 @@ class DeviceAliasTest(unittest.TestCase):
         self.assertTrue(store.approve(dev))
         self.assertEqual(store.find_via(B_ID, REF), dev)
         self.assertEqual(store.access(dev, "127.0.0.9", UA), ("ok", dev))
+
+    def test_readmit_via_keeps_name_and_added(self):
+        """I4: re-admitting a known device from the peer keeps the owner's Rinomina name and 'added'."""
+        clock = [1000.0]
+        store = devices.DeviceStore(self.path + "4", fresh_install=True, now=lambda: clock[0])
+        dev = store.admit_via("127.0.0.9", UA, "iPhone di Yuri", B_ID, REF)
+        store.rename(dev, "Telefono")
+        clock[0] += 50
+        self.assertEqual(store.admit_via("127.0.0.7", UA + " x", "Nome dal peer", B_ID, REF), dev)
+        row = [d for d in store.approved() if d["id"] == dev][0]
+        self.assertEqual((row["name"], row["last"], row["ip"]), ("Telefono", 1050.0, "127.0.0.7"))
+        self.assertEqual(store._dev[dev]["added"], 1000.0)
+        self.assertEqual(store._dev[dev]["ua"], UA + " x")
+        self.assertEqual((row["via"], row["ref"]), (B_ID, REF))
+        self.assertEqual(len(store.approved()), 1)
+        again = devices.DeviceStore(self.path + "4", fresh_install=True)
+        self.assertEqual([d["name"] for d in again.approved()], ["Telefono"])
 
     def test_via_wait_refused_stays_out_with_require_off(self):
         store = devices.DeviceStore(self.path + "3", fresh_install=False)

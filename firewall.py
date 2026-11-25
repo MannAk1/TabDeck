@@ -73,8 +73,12 @@ def subnet_for(ip):
     return str(ipaddress.ip_network("%s/%d" % (a, 28 if a in HOTSPOT_NET else 24), strict=False))
 
 
-def python_path(data_dir, executable=None):
-    """Il Python di TabDeck: data/python.txt se c'e', altrimenti l'interprete in uso; python.exe -> pythonw.exe."""
+PROGRAMS = ("pythonw.exe", "python.exe")     # avvio automatico / tray, e tabdeck.bat con la console
+
+
+def python_programs(data_dir, executable=None):
+    """I Python di TabDeck da far passare: pythonw.exe e python.exe della stessa installazione (data/python.txt se
+    c'e', altrimenti l'interprete in uso), quelli che esistono; se nessuno dei due, il percorso stesso."""
     path = None
     try:
         with open(os.path.join(data_dir, "python.txt"), encoding="utf-8-sig") as f:
@@ -82,11 +86,10 @@ def python_path(data_dir, executable=None):
     except OSError:
         pass
     path = path or executable or sys.executable
-    if os.path.basename(path).lower() == "python.exe":
-        w = os.path.join(os.path.dirname(path), "pythonw.exe")
-        if os.path.isfile(w):
-            return w
-    return path
+    if os.path.basename(path).lower() not in PROGRAMS:
+        return [path]
+    d = os.path.dirname(path)
+    return [os.path.join(d, n) for n in PROGRAMS if os.path.isfile(os.path.join(d, n))] or [path]
 
 
 def _inside(addr, net):
@@ -117,9 +120,16 @@ def matching(rules, port):
     return out
 
 
-def check(rules, port, python_path, subnet):
-    """Problemi della regola di TabDeck (testi esatti: ISSUES); lista vuota = a posto. `rules` e' il risultato
-    di read_rules() (non None); `subnet` e' la rete reale del PC, la passa il chiamante."""
+def _key(p):
+    return os.path.normcase(os.path.normpath(p))
+
+
+def check(rules, port, programs, subnet, running=None):
+    """Problemi delle regole di TabDeck (testi esatti: ISSUES); lista vuota = a posto. `rules` e' il risultato
+    di read_rules() (non None); `programs` = python_programs() (o un solo percorso); `subnet` e' la rete reale del
+    PC; `running` = l'interprete in uso (sys.executable), che deve essere coperto da una regola attiva.
+    Una regola per programma (pythonw.exe e python.exe della stessa installazione) non e' un doppione."""
+    programs = [programs] if isinstance(programs, str) else [p for p in programs or [] if p]
     m = matching(rules, port)
     if not m:
         return ["missing"]
@@ -127,7 +137,7 @@ def check(rules, port, python_path, subnet):
     if not on:
         return ["disabled"]
     net = ipaddress.ip_network(subnet, strict=False)
-    found = set()
+    found, covered, any_prog = set(), set(), False
     for r in on:
         remote = r.get("remote") or ["Any"]
         if not all(_inside(a, net) for a in remote):
@@ -135,10 +145,17 @@ def check(rules, port, python_path, subnet):
         prog = (r.get("program") or "").strip()
         if prog.lower() in ("", "any"):
             found.add("noprogram")
-        elif python_path and not _same(prog, python_path):
+            any_prog = True
+            continue
+        covered.add(_key(prog))
+        if programs and not any(_same(prog, p) for p in programs):
             found.add("program_mismatch")
+    if running and not any_prog and _key(running) not in covered:
+        found.add("program_mismatch")
     if len(m) > 1:
-        found.add("duplicate")
+        progs = sorted(_key((r.get("program") or "").strip() or "any") for r in m)
+        if not (len(programs) > 1 and progs == sorted(_key(p) for p in programs)):
+            found.add("duplicate")
     return [i for i in ISSUES if i in found]
 
 
@@ -150,11 +167,16 @@ def pick_profile(rules, port, subnet):
     return "Public" if ipaddress.ip_network(subnet, strict=False).subnet_of(HOTSPOT_NET) else "Private"
 
 
-def fix_command(port, python_path, profile, subnet):
-    """Una riga PowerShell (da eseguire come amministratore) che sostituisce le regole 'TabDeck*' con una sola,
-    limitata alla porta, alla rete e al Python di TabDeck. TabDeck non la esegue mai."""
-    prog = _QUOTES.sub(r"\1\1", str(python_path))
-    return ("Remove-NetFirewallRule -DisplayName 'TabDeck*' -ErrorAction SilentlyContinue; "
-            "New-NetFirewallRule -DisplayName 'TabDeck (TCP %d, hotspot)' -Direction Inbound -Action Allow "
-            "-Protocol TCP -LocalPort %d -RemoteAddress %s -Profile %s -Program '%s'"
-            % (port, port, subnet, profile, prog))
+def fix_command(port, programs, profile, subnet):
+    """Una riga PowerShell (da eseguire come amministratore) che sostituisce le regole 'TabDeck*' con una per
+    programma (`programs` = python_programs(), o un solo percorso): 'TabDeck (TCP <porta>, hotspot)' e, per
+    python.exe, 'TabDeck (TCP <porta>, hotspot, console)'; limitate alla porta e alla rete. TabDeck non la esegue mai."""
+    programs = [programs] if isinstance(programs, str) else list(programs)
+    out = ["Remove-NetFirewallRule -DisplayName 'TabDeck*' -ErrorAction SilentlyContinue"]
+    for p in programs:
+        name = "TabDeck (TCP %d, hotspot%s)" % (port, ", console" if os.path.basename(p).lower() == "python.exe"
+                                                and len(programs) > 1 else "")
+        out.append("New-NetFirewallRule -DisplayName '%s' -Direction Inbound -Action Allow "
+                   "-Protocol TCP -LocalPort %d -RemoteAddress %s -Profile %s -Program '%s'"
+                   % (name, port, subnet, profile, _QUOTES.sub(r"\1\1", str(p))))
+    return "; ".join(out)

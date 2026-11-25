@@ -80,7 +80,8 @@ def peer_rows_view(rows, pair_state, now):
                            dot="on" if r["online"] else "off", trust=bool(r["trust"]),
                            note=UNLINKED_NOTE if r.get("maybe_unlinked") else ""))
         else:
-            btn = [] if (target == r["id"] or st.get("locked")) else [("Collega", "link", r["id"])]
+            # un tentativo alla volta: durante un collegamento in corso niente Collega su nessuna riga
+            btn = [] if (target or st.get("locked")) else [("Collega", "link", r["id"])]
             out.append(_pv(name, btn, name=name, peer=r["id"], dot="on" if r["online"] else "off"))
     return out
 
@@ -209,7 +210,7 @@ FIREWALL_TEXT = {
     "disabled": "la regola di TabDeck e' disattivata",
     "wide": "la regola e' aperta a indirizzi fuori dalla rete dell'hotspot",
     "noprogram": "la regola non e' limitata al Python di TabDeck",
-    "program_mismatch": "la regola punta a un altro Python (aggiornato o spostato?)",
+    "program_mismatch": "la regola non copre il Python in uso (aggiornato, spostato o avviato da tabdeck.bat?)",
     "duplicate": "ci sono piu' regole per TabDeck",
 }
 

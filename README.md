@@ -25,7 +25,8 @@ trovi il riepilogo. I passi:
 - chiede conferma della **rete di casa**: TabDeck ascolterà solo lì, non sui Wi-Fi di bar o alberghi;
 - se Windows considera la rete di casa "pubblica", propone di renderla "privata";
 - crea la regola del **firewall** (porta 8765, solo dalla rete di casa, solo su reti private, solo per il Python
-  di TabDeck): Windows chiede il permesso di amministratore una volta sola;
+  di TabDeck: `pythonw.exe` e, con una seconda regola "console", `python.exe` di `tabdeck.bat`): Windows chiede il
+  permesso di amministratore una volta sola;
 - propone l'**avvio automatico** con Windows;
 - avvia TabDeck e apre sul PC la pagina con il **codice QR**.
 
@@ -83,7 +84,7 @@ riapre sull'altro PC con la stessa sezione e le stesse opzioni del dispositivo (
 **Cambiare PC**: sul telefono compare un quadrato **PC** con l'iniziale del PC attuale (e sul tablet il nome
 accanto alla batteria). Un tocco apre l'elenco: pallino verde = raggiungibile, grigio = spento; tocca l'altro PC e
 in un paio di secondi sei lì. Se non risponde vedi "*nome* non risponde" e resti dove sei. L'icona sulla Home resta
-legata al PC da cui l'hai creata. Il nome di ogni PC si cambia con **Rinomina** nella finestra.
+legata al PC da cui l'hai creata. Il nome di questo PC si cambia con **Rinomina** nella finestra.
 
 **Primo arrivo**: la prima volta che un dispositivo arriva su un PC deve essere approvato lì, con il codice di 4 cifre
 e **Approva** nella finestra, come un telefono nuovo; poi viene ricordato e i passaggi successivi sono immediati.
@@ -93,7 +94,8 @@ dispositivo in arrivo aspetta l'approvazione anche se "Richiedi approvazione" è
 
 **Schema**: nel pannello Dispositivi, **Elenco | Schema** mostra una casella per ogni PC e sotto ognuna i dispositivi che
 lo stanno usando (verde = attivo da meno di 10 secondi, grigio = inattivo, giallo = in attesa); una linea tratteggiata
-dice che il dispositivo è approvato anche sull'altro PC. Un PC spento è grigio con "non raggiungibile". Cliccando un
+dice che il dispositivo è approvato anche sull'altro PC. Un PC spento ha la casella grigia con "non raggiungibile" e
+la linea del collegamento rossa. Cliccando un
 dispositivo di questo PC trovi Approva / Rinomina / Rimuovi; quelli degli altri PC si gestiscono da quel PC.
 
 **Scollegare**: **Scollega** su uno dei due PC toglie il collegamento e lo comunica all'altro. Se l'altro era spento,
@@ -104,8 +106,8 @@ già arrivati restano finché non li togli.
 **Firewall**: TabDeck controlla (solo in lettura, non cambia mai nulla da solo) la regola del firewall di Windows. Se
 manca, è troppo larga o punta a un altro Python, nella finestra compare un avviso con **Copia comando (da eseguire
 come amministratore)**: apri PowerShell come amministratore, incolla (clic destro), Invio, poi **Ricontrolla**. Il
-comando sostituisce le regole di TabDeck con una sola: porta 8765, solo la rete dell'hotspot, solo il Python di
-TabDeck. Va fatto su ogni PC (anche sul PC "vecchio", che ha ancora la regola per un solo indirizzo).
+comando sostituisce le regole di TabDeck con due (una per `pythonw.exe`, una "console" per `python.exe`, usato da
+`tabdeck.bat`): porta 8765, solo la rete dell'hotspot, solo il Python di TabDeck. Va fatto su ogni PC (anche sul PC "vecchio", che ha ancora la regola per un solo indirizzo).
 
 **Limite da sapere**: TabDeck parla in HTTP semplice, senza cifratura. Chi conosce la password del tuo hotspot e sa
 catturare il traffico potrebbe leggere ciò che passa tra telefono e PC. Il collegamento tra PC non peggiora le cose

@@ -10,6 +10,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import firewall  # noqa: E402
 
 PY = r"C:\Python312\pythonw.exe"
+PYC = r"C:\Python312\python.exe"          # stessa installazione, con la console (tabdeck.bat)
+PAIR = [PY, PYC]
 SUBNET = "172.20.10.0/28"
 
 
@@ -67,6 +69,23 @@ class CheckTest(unittest.TestCase):
     def test_port_list_matches(self):
         self.assertEqual(self.chk([rule(port="80,8765")]), [])
 
+    def test_pair_of_rules_is_ok_not_duplicate(self):
+        pair = [rule(), rule(name="TabDeck (TCP 8765, hotspot, console)", program=PYC)]
+        for running in (PY, PYC, PYC.lower(), None):
+            self.assertEqual(firewall.check(pair, 8765, PAIR, SUBNET, running), [], running)
+        # una terza regola, o la stessa due volte, e' un doppione
+        self.assertEqual(firewall.check(pair + [rule(name="TabDeck vecchia")], 8765, PAIR, SUBNET, PY), ["duplicate"])
+        self.assertEqual(firewall.check([rule(), rule()], 8765, PAIR, SUBNET, PY), ["duplicate"])
+
+    def test_running_interpreter_must_be_covered(self):
+        # solo pythonw.exe: avviato da tabdeck.bat (python.exe) il telefono e' bloccato
+        self.assertEqual(firewall.check([rule()], 8765, PAIR, SUBNET, PYC), ["program_mismatch"])
+        self.assertEqual(firewall.check([rule()], 8765, PAIR, SUBNET, PY), [])
+        self.assertEqual(firewall.check([rule()], 8765, PAIR, SUBNET, r"C:\venv\Scripts\python.exe"),
+                         ["program_mismatch"])
+        # una regola senza programma copre tutti (ma resta "noprogram")
+        self.assertEqual(firewall.check([rule(program="Any")], 8765, PAIR, SUBNET, PYC), ["noprogram"])
+
     def test_issue_order(self):
         r = rule(remote=["Any"], program="Any")
         self.assertEqual(self.chk([r, rule()]), ["wide", "noprogram", "duplicate"])
@@ -79,6 +98,18 @@ class FixTest(unittest.TestCase):
         self.assertIn("New-NetFirewallRule -DisplayName 'TabDeck (TCP 8765, hotspot)' -Direction Inbound "
                       "-Action Allow -Protocol TCP -LocalPort 8765 -RemoteAddress 172.20.10.0/28 "
                       "-Profile Public -Program '%s'" % PY, c)
+        self.assertNotIn("\n", c)
+
+    def test_pair_creates_both_rules(self):
+        c = firewall.fix_command(8765, PAIR, "Public", SUBNET)
+        self.assertTrue(c.startswith("Remove-NetFirewallRule -DisplayName 'TabDeck*' -ErrorAction SilentlyContinue; "))
+        self.assertIn("New-NetFirewallRule -DisplayName 'TabDeck (TCP 8765, hotspot)' -Direction Inbound "
+                      "-Action Allow -Protocol TCP -LocalPort 8765 -RemoteAddress 172.20.10.0/28 "
+                      "-Profile Public -Program '%s'" % PY, c)
+        self.assertIn("; New-NetFirewallRule -DisplayName 'TabDeck (TCP 8765, hotspot, console)' -Direction Inbound "
+                      "-Action Allow -Protocol TCP -LocalPort 8765 -RemoteAddress 172.20.10.0/28 "
+                      "-Profile Public -Program '%s'" % PYC, c)
+        self.assertEqual(c.count("New-NetFirewallRule"), 2)
         self.assertNotIn("\n", c)
 
     def test_quote_in_path_doubled(self):
@@ -114,20 +145,23 @@ class HelpersTest(unittest.TestCase):
         self.assertIsNone(firewall.subnet_for(None))
         self.assertIsNone(firewall.subnet_for("nonsense"))
 
-    def test_python_path(self):
+    def test_python_programs(self):
         d = tempfile.mkdtemp()
         pyd = tempfile.mkdtemp()
         py, pyw = os.path.join(pyd, "python.exe"), os.path.join(pyd, "pythonw.exe")
         open(py, "w").close()
         open(pyw, "w").close()
-        # niente python.txt: l'interprete in uso, python.exe -> pythonw.exe
-        self.assertEqual(firewall.python_path(d, py), pyw)
-        self.assertEqual(firewall.python_path(d, pyw), pyw)
+        # niente python.txt: l'installazione dell'interprete in uso, tutti e due
+        self.assertEqual(firewall.python_programs(d, py), [pyw, py])
+        self.assertEqual(firewall.python_programs(d, pyw), [pyw, py])
         with open(os.path.join(d, "python.txt"), "w", encoding="utf-8") as f:
             f.write(py + "\n")
-        self.assertEqual(firewall.python_path(d, r"C:\altro\python.exe"), pyw)
+        self.assertEqual(firewall.python_programs(d, r"C:\altro\python.exe"), [pyw, py])
         os.remove(pyw)
-        self.assertEqual(firewall.python_path(d, r"C:\altro\python.exe"), py)
+        self.assertEqual(firewall.python_programs(d, r"C:\altro\python.exe"), [py])
+        os.remove(py)                     # nessuno dei due c'e': il percorso stesso
+        self.assertEqual(firewall.python_programs(d, None), [py])
+        self.assertEqual(firewall.python_programs(tempfile.mkdtemp(), r"C:\x\py.exe"), [r"C:\x\py.exe"])
 
 
 def _cp(out, code=0):
@@ -229,6 +263,25 @@ class AppTest(unittest.TestCase):
             self.td.firewall_check()
         self.assertIsNone(self.app.firewall())
         m.assert_not_called()
+
+    def test_only_pythonw_rule_reports_console_start(self):
+        pyd = tempfile.mkdtemp()
+        py, pyw = os.path.join(pyd, "python.exe"), os.path.join(pyd, "pythonw.exe")
+        open(py, "w").close()
+        open(pyw, "w").close()
+        with open(os.path.join(self.td.DATA_DIR, "python.txt"), "w", encoding="utf-8") as f:
+            f.write(py)
+        with mock.patch.object(firewall, "read_rules", return_value=[rule(program=pyw)]), \
+                mock.patch.object(self.td.sys, "executable", py):
+            self.td.firewall_check()
+        r = self.app.firewall()
+        self.assertEqual(r["issues"], ["program_mismatch"])
+        self.assertEqual(r["fix"].count("New-NetFirewallRule"), 2)
+        both = [rule(program=pyw), rule(name="TabDeck (TCP 8765, hotspot, console)", program=py)]
+        with mock.patch.object(firewall, "read_rules", return_value=both), \
+                mock.patch.object(self.td.sys, "executable", py):
+            self.td.firewall_check()
+        self.assertEqual(self.app.firewall()["issues"], [])
 
     def test_no_rules_is_missing(self):
         with mock.patch.object(firewall, "read_rules", return_value=[]):
