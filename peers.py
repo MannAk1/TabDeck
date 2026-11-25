@@ -6,10 +6,13 @@ byte; da chiave e trascrizione dello scambio un codice di 6 cifre che i due uten
 mettesse in mezzo otterrebbe codici diversi sui due PC). Dopo il collegamento ogni richiesta tra server e' firmata
 con HMAC-SHA256 (metodo, percorso, ora, mittente, destinatario, corpo): si accettano solo firme entro 120 s dall'ora attuale e mai la stessa
 due volte. Gli ID dei dispositivi sono credenziali: verso l'altro PC si mandano solo come etichetta HMAC.
-Solo libreria standard, nessuno stato su disco.
+Solo libreria standard. Su disco: data/pc.json (identita' di questo PC) e data/peers.json (PC collegati, con la chiave).
 """
 import hashlib
 import hmac
+import json
+import os
+import re
 import secrets
 import threading
 import time
@@ -147,3 +150,200 @@ class SigCheck:
 def dev_tag(key, dev_id):
     """Etichetta di un dispositivo da mandare all'altro PC al posto del suo ID (32 caratteri esadecimali)."""
     return hmac.new(key, b"dev" + _b(dev_id), hashlib.sha256).digest()[:16].hex()
+
+
+# --- identita' di questo PC e PC collegati ---
+_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+DISCOVERED_TTL = 180       # un PC visto in rete sparisce dall'elenco dopo 3 minuti senza risposte
+
+
+def valid_id(s):
+    return isinstance(s, str) and bool(_ID_RE.match(s))
+
+
+def safe_name(s):
+    """Nome arrivato da fuori (PC o dispositivo): solo caratteri stampabili, senza spazi ai lati, al massimo 40."""
+    if not isinstance(s, str):
+        return ""
+    return "".join(c for c in s if c.isprintable()).strip()[:40].strip()
+
+
+def _save_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(tmp, path)
+
+
+def load_identity(path, default_name):
+    """Identita' di questo PC {"id","name"} da data/pc.json; se manca o e' rovinata ne crea una nuova e la salva."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        if valid_id(d.get("id")):
+            return {"id": d["id"], "name": safe_name(d.get("name")) or safe_name(default_name) or "PC"}
+    except (OSError, ValueError, AttributeError):
+        pass
+    ident = {"id": secrets.token_hex(16), "name": safe_name(default_name) or "PC"}
+    try:
+        _save_json(path, ident)
+    except OSError:
+        pass
+    return ident
+
+
+class PeerStore:
+    """PC collegati (data/peers.json: id, nome, indirizzo, chiave in esadecimale, fiducia) e PC visti in rete.
+    Un IP nuovo visto dalla ricerca resta solo "candidato": l'indirizzo salvato cambia con confirm_ip(), che si
+    chiama dopo una risposta firmata arrivata da quell'indirizzo. L'elenco dei PC visti vive solo in memoria."""
+
+    def __init__(self, path, now=time.time):
+        self.path, self.now = path, now
+        self.on_change = None
+        self._lock = threading.RLock()
+        self._p = {}            # id -> {name, ip, port, key (hex), trust, added}
+        self._cand = {}         # id -> (ip, port) visto in rete, non ancora confermato
+        self._disc = {}         # id -> {id, name, ip, port, ver, last}
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            for i, d in (data.get("peers") or {}).items():
+                if not (valid_id(i) and isinstance(d, dict)):
+                    continue
+                try:
+                    key = bytes.fromhex(d.get("key"))
+                    port = int(d.get("port"))
+                except (TypeError, ValueError):
+                    continue
+                if len(key) != 32 or not isinstance(d.get("ip"), str):
+                    continue
+                self._p[i] = {"name": safe_name(d.get("name")) or "PC", "ip": d["ip"], "port": port,
+                              "key": key.hex(), "trust": d.get("trust") is True, "added": d.get("added", 0)}
+        except (OSError, ValueError, AttributeError):
+            self._p = {}
+
+    # --- salvataggio ---
+    def _save(self):
+        _save_json(self.path, {"peers": self._p})
+
+    def _changed(self):
+        self._save()
+        self._notify()
+
+    def _notify(self):
+        cb = self.on_change
+        if cb:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    # --- PC collegati ---
+    def _view(self, i):
+        d = self._p[i]
+        return {"id": i, "name": d["name"], "ip": d["ip"], "port": d["port"], "trust": d["trust"],
+                "added": d["added"]}
+
+    def peers(self):
+        """Elenco dei PC collegati, senza la chiave."""
+        with self._lock:
+            return [self._view(i) for i in self._p]
+
+    def get(self, peer_id):
+        """Copia della voce (con la chiave in bytes e candidate_ip), o None."""
+        with self._lock:
+            if peer_id not in self._p:
+                return None
+            v = self._view(peer_id)
+            v["key"] = bytes.fromhex(self._p[peer_id]["key"])
+            c = self._cand.get(peer_id)
+            v["candidate_ip"], v["candidate_port"] = c if c else (None, None)
+            return v
+
+    def add(self, peer_id, name, ip, port, key):
+        """Salva un collegamento nuovo (fiducia spenta). ValueError se i dati non sono validi."""
+        if not valid_id(peer_id):
+            raise ValueError("ID non valido")
+        if not isinstance(key, (bytes, bytearray)) or len(key) != 32:
+            raise ValueError("chiave non valida")
+        if not isinstance(ip, str) or not ip or isinstance(port, bool) or not isinstance(port, int):
+            raise ValueError("indirizzo non valido")
+        with self._lock:
+            self._p[peer_id] = {"name": safe_name(name) or "PC", "ip": ip, "port": port,
+                                "key": bytes(key).hex(), "trust": False, "added": self.now()}
+            self._cand.pop(peer_id, None)
+            self._changed()
+
+    def remove(self, peer_id):
+        with self._lock:
+            if self._p.pop(peer_id, None) is None:
+                return False
+            self._cand.pop(peer_id, None)
+            self._changed()
+            return True
+
+    def set_trust(self, peer_id, trust):
+        with self._lock:
+            if peer_id not in self._p:
+                return False
+            self._p[peer_id]["trust"] = bool(trust)
+            self._changed()
+            return True
+
+    def rename(self, peer_id, name):
+        name = safe_name(name)
+        with self._lock:
+            if peer_id not in self._p or not name:
+                return False
+            self._p[peer_id]["name"] = name
+            self._changed()
+            return True
+
+    def confirm_ip(self, peer_id, ip, port):
+        """Nuovo indirizzo di un PC collegato, da chiamare solo dopo una risposta firmata arrivata da li'."""
+        if not isinstance(ip, str) or not ip or isinstance(port, bool) or not isinstance(port, int):
+            return False
+        with self._lock:
+            d = self._p.get(peer_id)
+            if d is None:
+                return False
+            d["ip"], d["port"] = ip, port
+            self._cand.pop(peer_id, None)
+            self._changed()
+            return True
+
+    # --- ricerca in rete ---
+    def seen(self, peer_id, name, ip, port, ver):
+        """Risposta della ricerca. Per un PC collegato un indirizzo diverso da quello salvato diventa solo
+        candidato: la ricerca non e' autenticata e non deve spostare il collegamento."""
+        if not valid_id(peer_id) or not isinstance(ip, str) or not ip \
+                or isinstance(port, bool) or not isinstance(port, int):
+            return
+        t = self.now()
+        if isinstance(ver, bool) or not isinstance(ver, (int, str)):
+            ver = None
+        with self._lock:
+            new = peer_id not in self._disc
+            self._disc[peer_id] = {"id": peer_id, "name": safe_name(name) or "PC", "ip": ip, "port": port,
+                                   "ver": ver, "last": t}
+            self._purge(t)
+            d = self._p.get(peer_id)
+            moved = False
+            if d is not None:
+                if (ip, port) == (d["ip"], d["port"]):
+                    moved = self._cand.pop(peer_id, None) is not None
+                elif self._cand.get(peer_id) != (ip, port):
+                    self._cand[peer_id] = (ip, port)
+                    moved = True
+        if new or moved:
+            self._notify()
+
+    def _purge(self, t):
+        for i in [i for i, d in self._disc.items() if t - d["last"] > DISCOVERED_TTL]:
+            del self._disc[i]
+
+    def discovered(self):
+        """PC visti di recente in rete: [{id, name, ip, port, ver, linked, last}]."""
+        with self._lock:
+            self._purge(self.now())
+            return [dict(d, linked=d["id"] in self._p) for d in self._disc.values()]
