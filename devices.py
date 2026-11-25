@@ -64,6 +64,9 @@ class DeviceStore:
                     self._dev[i] = {k: d.get(k) for k in ("name", "ua", "ip", "added", "last", "via", "ref")}
                     if not (valid_id(d.get("via")) and valid_id(d.get("ref"))):
                         self._dev[i]["via"] = self._dev[i]["ref"] = None
+                    al = d.get("aliases")
+                    al = al if isinstance(al, dict) else {}
+                    self._dev[i]["aliases"] = {v: r for v, r in al.items() if valid_id(v) and valid_id(r)}
         except (OSError, ValueError, AttributeError):
             self.require = bool(fresh_install)
         self._pend = {}            # ip -> {id, code, t, name, ua, via, ref}
@@ -105,12 +108,15 @@ class DeviceStore:
         niente doppioni, e il nome dato con Rinomina resta. Un dispositivo arrivato da un altro PC (via, ref) e uno
         locale, o arrivato da un PC diverso, sono sempre voci distinte."""
         ua = (ua or "")[:200]
+        aliases = dict((self._dev.get(dev_id) or {}).get("aliases") or {})   # gli alias restano (vedi add_alias)
         for old in [i for i, d in self._dev.items() if i != dev_id and d.get("ua") == ua and d.get("ip") == ip
                     and d.get("via") == via and d.get("ref") == ref]:
             d = self._dev.pop(old)
             if d.get("name") and d.get("name") != ua_name(ua):
                 name = d["name"]
-        self._dev[dev_id] = {"name": name, "ua": ua, "ip": ip, "added": t, "last": t, "via": via, "ref": ref}
+            aliases = dict(d.get("aliases") or {}, **aliases)
+        self._dev[dev_id] = {"name": name, "ua": ua, "ip": ip, "added": t, "last": t, "via": via, "ref": ref,
+                             "aliases": aliases}
 
     # --- decisione ---
     def _purge(self, t):
@@ -191,7 +197,36 @@ class DeviceStore:
             for i, d in self._dev.items():
                 if d.get("via") == via and d.get("ref") == ref:
                     return i
+            for i, d in self._dev.items():
+                if (d.get("aliases") or {}).get(via) == ref:
+                    return i
             return None
+
+    def add_alias(self, dev_id, via, ref):
+        """Ritorno a casa: il dispositivo approvato dev_id e' anche (via, ref) per l'altro PC. Da li' in poi
+        find_via lo ritrova con il suo ID di questo PC. Togliendo il dispositivo se ne va anche l'alias."""
+        if not (valid_id(via) and valid_id(ref)):
+            return False
+        with self._lock:
+            d = self._dev.get(dev_id) if valid_id(dev_id) else None
+            if d is None:
+                return False
+            for o in self._dev.values():           # un alias appartiene a un solo dispositivo
+                if (o.get("aliases") or {}).get(via) == ref:
+                    del o["aliases"][via]
+            d.setdefault("aliases", {})[via] = ref
+            self._changed()
+            return True
+
+    def drop_pending(self, dev_id):
+        """Toglie una richiesta in attesa senza bloccare nulla (non e' un Rifiuta)."""
+        with self._lock:
+            ip, p = self._pending_of(dev_id)
+            if p is None:
+                return False
+            del self._pend[ip]
+            self._changed()
+            return True
 
     @staticmethod
     def _check_via(via, ref):
@@ -203,6 +238,9 @@ class DeviceStore:
         self._check_via(via, ref)
         with self._lock:
             dev_id = self.find_via(via, ref) or new_id()
+            d = self._dev.get(dev_id)
+            if d is not None and (d.get("via"), d.get("ref")) != (via, ref):
+                return dev_id             # ritrovato con un alias: resta il dispositivo di questo PC, com'e'
             for pip in [p for p, x in self._pend.items() if x["id"] == dev_id]:
                 del self._pend[pip]
             self._add(dev_id, name, ua, ip, self.now(), via, ref)
@@ -302,4 +340,5 @@ class DeviceStore:
     def approved(self):
         with self._lock:
             return [{"id": i, "name": d["name"], "ip": d["ip"], "last": d["last"] or 0,
-                     "via": d.get("via"), "ref": d.get("ref")} for i, d in self._dev.items()]
+                     "via": d.get("via"), "ref": d.get("ref"), "aliases": dict(d.get("aliases") or {})}
+                    for i, d in self._dev.items()]

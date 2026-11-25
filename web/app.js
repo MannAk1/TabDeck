@@ -32,6 +32,7 @@ var CD0 = __CD__, CD = {}, PEND = null, ARR = null, NA = [], USE = {};
 /* ID del dispositivo (approvazione dal PC): anche in localStorage, perche' l'app dalla schermata Home di iOS
    ha cookie suoi. Va in X-Device su ogni richiesta. */
 var DEVICE = "__DEVICE__", APPR = __APPR__;
+var PCS = __PCS__, PCNAME = __PCNAME__, LOCALIN = __LOCALIN__;
 (function () { var a = document.getElementById("apprst"); if (a) { a.textContent = APPR ? "Attiva" : "Disattivata"; } })();
 try { if (DEVICE) { localStorage.setItem("tdd", DEVICE); } else { DEVICE = localStorage.getItem("tdd") || ""; } } catch (e) {}
 var TOKEN = "__TOKEN__", LOADOUT = __LOADOUT__, SETTINGS = __SETTINGS__, ALWAYS = __ALWAYS__, HOLD_MS = __HOLD__, editMode = false, online = true, multiActive = false;

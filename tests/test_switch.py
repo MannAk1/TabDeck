@@ -1,0 +1,522 @@
+import http.client
+import json
+import os
+import re
+import socket
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from urllib.parse import quote
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import devices  # noqa: E402
+import peers  # noqa: E402
+import tabdeck  # noqa: E402
+
+TOKEN = "A" * 24
+A_ID = "1" * 32          # questo PC (il server vero)
+B_ID = "e" * 32          # l'altro PC simulato
+C_ID = "c" * 32
+UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148 Safari/604.1"
+REF = "ab" * 16
+GLOBALS = ("ME", "PEERS", "PAIR", "TICKETS", "DEVICES", "PEER_HTTP")
+
+
+def _free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+class SwitchTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.old = (tabdeck.PORT, tabdeck.TOKEN_FILE, tabdeck.SERVER)
+        tabdeck.PORT = _free_port()
+        tabdeck.TOKEN_FILE = os.path.join(tempfile.mkdtemp(), "token.txt")
+        cls.srv, _ = tabdeck.start_server("127.0.0.1", TOKEN)
+
+    @classmethod
+    def tearDownClass(cls):
+        tabdeck.stop_server(cls.srv)
+        tabdeck.PORT, tabdeck.TOKEN_FILE, tabdeck.SERVER = cls.old
+
+    def setUp(self):
+        self.saved = {g: getattr(tabdeck, g) for g in GLOBALS}
+        self.saved_unlinked = set(tabdeck.PEER_UNLINKED)
+        self.d = d = tempfile.mkdtemp()
+        self.clock = [time.time()]
+        tabdeck.ME = {"id": A_ID, "name": "Desktop"}
+        tabdeck.PEERS = peers.PeerStore(os.path.join(d, "peers.json"), now=lambda: self.clock[0])
+        tabdeck.PAIR = peers.Pairing(tabdeck.PEERS, A_ID, "Desktop", port=tabdeck.PORT)
+        tabdeck.TICKETS = peers.Tickets()
+        tabdeck.DEVICES = self.store = devices.DeviceStore(os.path.join(d, "devices.json"), fresh_install=True)
+        self.calls = []
+
+    def tearDown(self):
+        for g, v in self.saved.items():
+            setattr(tabdeck, g, v)
+        tabdeck.PEER_UNLINKED.clear()
+        tabdeck.PEER_UNLINKED.update(self.saved_unlinked)
+
+    # --- aiuti ---
+    def link(self, peer_id=B_ID, name="Laptop", ip="127.0.0.1", port=9999):
+        key = os.urandom(32)
+        tabdeck.PEERS.add(peer_id, name, ip, port, key)
+        return key
+
+    def fake_peer(self, reply):
+        def fake(ip, port, method, path, body=None, key=None, peer_id=None, timeout=None, me_id=None):
+            self.calls.append({"ip": ip, "port": port, "method": method, "path": path, "body": body,
+                               "key": key, "peer_id": peer_id})
+            return reply
+        tabdeck.PEER_HTTP = fake
+
+    def req(self, method, path, headers=None, body=None):
+        c = http.client.HTTPConnection("127.0.0.1", tabdeck.PORT, timeout=10)
+        h = {"Host": "127.0.0.1:%d" % tabdeck.PORT, "User-Agent": UA}
+        if body is not None:
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+        h.update(headers or {})
+        c.request(method, path, body=body, headers=h)
+        r = c.getresponse()
+        data = r.read().decode("utf-8", "replace")
+        cookies = r.msg.get_all("Set-Cookie") or []
+        c.close()
+        return r.status, data, cookies
+
+    def switch(self, dev, to=B_ID, tab="hd2", local='{"fs":"off","zz":"1"}'):
+        body = "to=%s&tab=%s&local=%s" % (to, tab, quote(local))
+        return self.req("POST", "/switch", {"X-Token": TOKEN, "X-Device": dev}, body)
+
+    def approved_dev(self):
+        _st, dev = self.store.admit(None, "127.0.0.1", UA, "iPhone")
+        return dev
+
+    def b_ticket(self, key, ref=REF):
+        """Il PC B (simulato) chiede a questo PC un biglietto per un suo dispositivo (rotta firmata vera)."""
+        body = {"ref": ref, "name": "iPhone di Yuri", "ua": UA, "ip": "127.0.0.1", "tab": "hd2",
+                "local": {"fs": "off"}}
+        r = tabdeck.peer_http("127.0.0.1", tabdeck.PORT, "POST", "/peer/ticket", body, key, A_ID, me_id=B_ID)
+        return r["url"].split("tk=")[1]
+
+    @staticmethod
+    def cookie(cookies, name):
+        for c in cookies:
+            m = re.match(r"%s=([^;]+)" % name, c)
+            if m:
+                return m.group(1)
+        return None
+
+    @staticmethod
+    def js_global(page, name):
+        m = re.search(r"\b%s = (.*?)[,;]\s*(?:PCNAME|LOCALIN|\n|\r)" % name, page)
+        return json.loads(m.group(1))
+
+    # --- /switch ---
+    def test_switch_returns_ticket_url(self):
+        key = self.link()
+        dev = self.approved_dev()
+        url = "http://127.0.0.1:9999/?tk=" + "cd" * 16
+        self.fake_peer({"url": url})
+        st, data, _c = self.switch(dev)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(data), {"url": url})
+        call = self.calls[0]
+        self.assertEqual((call["method"], call["path"], call["peer_id"], call["key"]),
+                         ("POST", "/peer/ticket", B_ID, key))
+        self.assertEqual(call["body"]["ref"], peers.dev_tag(key, dev))
+        self.assertEqual(call["body"]["local"], {"fs": "off"})
+        self.assertEqual(call["body"]["tab"], "hd2")
+        self.assertNotIn(dev, json.dumps(call["body"]))      # l'ID non esce mai
+
+    def test_switch_ref_for_device_from_that_peer(self):
+        key = self.link()
+        dev = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)
+        self.fake_peer({"url": "http://127.0.0.1:9999/?tk=" + "cd" * 16})
+        self.assertEqual(self.switch(dev)[0], 200)
+        self.assertEqual(self.calls[0]["body"]["ref"], REF)
+        self.assertNotEqual(REF, peers.dev_tag(key, dev))
+
+    def test_switch_rejects_foreign_url(self):
+        self.link()
+        dev = self.approved_dev()
+        for bad in ("http://8.8.8.8:9999/?tk=" + "cd" * 16, "javascript:alert(1)//127.0.0.1:9999/?tk=",
+                    "http://127.0.0.1:9999/?tk=" + "cd" * 16 + "&x=1", 5):
+            self.fake_peer({"url": bad})
+            st, data, _c = self.switch(dev)
+            self.assertEqual((st, json.loads(data)), (200, {"err": "down", "name": "Laptop"}))
+
+    def test_switch_peer_down_message(self):
+        self.link()
+        dev = self.approved_dev()
+        for reply in (None, {"unlinked": True}):
+            self.fake_peer(reply)
+            st, data, _c = self.switch(dev)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(data), {"err": "down", "name": "Laptop"})
+
+    def test_switch_unknown_peer_403(self):
+        self.link()
+        dev = self.approved_dev()
+        self.fake_peer({"url": "http://127.0.0.1:9999/?tk=" + "cd" * 16})
+        self.assertEqual(self.switch(dev, to=C_ID)[0], 403)
+        self.assertEqual(self.switch(dev, to="nope")[0], 403)
+        self.assertEqual(self.switch(dev, to=A_ID)[0], 403)
+        # dispositivo non approvato (in attesa) o senza ID
+        self.assertEqual(self.switch(devices.new_id())[0], 403)
+        st, _d, _c = self.req("POST", "/switch", {"X-Token": TOKEN}, "to=" + B_ID)
+        self.assertEqual(st, 403)
+        self.assertEqual(self.calls, [])
+
+    def test_switch_bad_fields_400(self):
+        self.link()
+        dev = self.approved_dev()
+        self.fake_peer({"url": "http://127.0.0.1:9999/?tk=" + "cd" * 16})
+        self.assertEqual(self.switch(dev, local="[1,2")[0], 400)
+        self.assertEqual(self.switch(dev, tab="evil")[0], 400)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.switch(dev, tab="", local="")[0], 200)
+        self.assertEqual((self.calls[0]["body"]["tab"], self.calls[0]["body"]["local"]), (None, {}))
+
+    # --- /?tk= ---
+    def test_tk_sets_cookie_with_local_id(self):
+        dev = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)
+        tk = tabdeck.TICKETS.issue(dev, "127.0.0.1", devices.ua_name(UA), "hd2", {"fs": "off"})
+        st, page, cookies = self.req("GET", "/?tk=" + tk)
+        self.assertEqual(st, 200)
+        self.assertEqual(self.cookie(cookies, "tdd"), dev)
+        self.assertEqual(self.cookie(cookies, "td"), TOKEN)
+        self.assertEqual(self.js_global(page, "LOCALIN"), {"fs": "off", "tab": "hd2"})
+
+    def test_localin_drops_unknown_keys(self):
+        dev = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)
+        tk = tabdeck.TICKETS.issue(dev, "127.0.0.1", devices.ua_name(UA), "zz",
+                                   {"fs": "off", "zz": "x", "kb": "<b>", "mb": "left"})
+        st, page, _c = self.req("GET", "/?tk=" + tk)
+        self.assertEqual(st, 200)
+        self.assertEqual(self.js_global(page, "LOCALIN"), {"fs": "off", "mb": "left"})
+
+    def test_tk_reuse_or_other_ip_gets_recover_page(self):
+        dev = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)
+        fam = devices.ua_name(UA)
+        tk = tabdeck.TICKETS.issue(dev, "127.0.0.1", fam, None, {})
+        self.assertEqual(self.req("GET", "/?tk=" + tk)[0], 200)
+        for t in (tk,                                                          # gia' usato
+                  tabdeck.TICKETS.issue(dev, "127.0.0.2", fam, None, {}),      # altro IP
+                  tabdeck.TICKETS.issue(dev, "127.0.0.1", "iPad", None, {}),   # altra famiglia
+                  "zz", "../x"):
+            st, page, cookies = self.req("GET", "/?tk=" + t)
+            self.assertEqual(st, 403)
+            self.assertIn("localStorage", page)                               # recover.html
+            self.assertIsNone(self.cookie(cookies, "tdd"))
+
+    def test_tk_sends_one_response(self):
+        dev = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)
+        tk = tabdeck.TICKETS.issue(dev, "127.0.0.1", devices.ua_name(UA), None, {})
+        s = socket.create_connection(("127.0.0.1", tabdeck.PORT), timeout=5)
+        try:
+            s.sendall(("GET /?tk=%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUser-Agent: %s\r\n\r\n"
+                       % (tk, tabdeck.PORT, UA)).encode())
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += s.recv(65536)
+            head, body = data.split(b"\r\n\r\n", 1)
+            n = int(re.search(rb"Content-Length: (\d+)", head).group(1))
+            while len(body) < n:
+                body += s.recv(65536)
+            self.assertTrue(head.startswith(b"HTTP/1.1 200"))
+            self.assertEqual(body[n:], b"")
+            s.settimeout(0.5)
+            with self.assertRaises(socket.timeout):     # keep-alive: nessuna seconda risposta (403) dietro la pagina
+                s.recv(1)
+        finally:
+            s.close()
+
+    def test_tk_failed_but_approved_cookie_gets_page(self):
+        dev = self.approved_dev()
+        st, _p, _c = self.req("GET", "/?tk=" + "cd" * 16, {"Cookie": "tdd=" + dev})
+        self.assertEqual(st, 200)
+
+    def test_trust_off_tk_lands_on_wait_page(self):
+        key = self.link()
+        tk = self.b_ticket(key)
+        pend = self.store.pending()
+        st, page, cookies = self.req("GET", "/?tk=" + tk)
+        self.assertEqual(st, 200)
+        self.assertIn(pend[0]["code"], page)
+        self.assertIn('class="pending"', page)
+        self.assertEqual(self.cookie(cookies, "tdd"), pend[0]["id"])
+        self.assertFalse(self.store.is_approved(pend[0]["id"]))
+
+    def test_removed_device_readmitted_with_trust_on(self):
+        key = self.link()
+        tabdeck.PEERS.set_trust(B_ID, True)
+        st, _p, cookies = self.req("GET", "/?tk=" + self.b_ticket(key))
+        first = self.cookie(cookies, "tdd")
+        self.assertEqual(st, 200)
+        self.store.remove(first)
+        st, _p, cookies = self.req("GET", "/?tk=" + self.b_ticket(key))
+        again = self.cookie(cookies, "tdd")
+        self.assertEqual(st, 200)
+        self.assertTrue(self.store.is_approved(again))
+        self.assertEqual(self.store.find_via(B_ID, REF), again)
+
+    def test_removed_device_pending_with_trust_off(self):
+        key = self.link()
+        self.b_ticket(key)
+        self.store.approve(self.store.pending()[0]["id"])
+        st, _p, cookies = self.req("GET", "/?tk=" + self.b_ticket(key))
+        dev = self.cookie(cookies, "tdd")
+        self.assertEqual(st, 200)
+        self.store.remove(dev)
+        st, page, cookies = self.req("GET", "/?tk=" + self.b_ticket(key))
+        self.assertEqual(st, 200)
+        self.assertIn('class="pending"', page)
+        self.assertFalse(self.store.is_approved(self.cookie(cookies, "tdd")))
+
+    # --- Ruling 7: ritorno a casa ---
+    def test_return_home_merges_alias_trust_on(self):
+        key = self.link()
+        tabdeck.PEERS.set_trust(B_ID, True)
+        home = self.approved_dev()
+        tk = self.b_ticket(key)
+        minted = self.store.find_via(B_ID, REF)
+        self.assertNotEqual(minted, home)
+        st, _p, cookies = self.req("GET", "/?tk=" + tk, {"Cookie": "tdd=" + home})
+        self.assertEqual(st, 200)
+        self.assertEqual(self.cookie(cookies, "tdd"), home)
+        self.assertFalse(self.store.is_approved(minted))           # la voce nuova se ne va
+        self.assertEqual(self.store.find_via(B_ID, REF), home)
+        # il passaggio dopo arriva direttamente come home, che resta un dispositivo locale
+        tk = self.b_ticket(key)
+        st, _p, cookies = self.req("GET", "/?tk=" + tk)
+        self.assertEqual(self.cookie(cookies, "tdd"), home)
+        row = next(d for d in self.store.approved() if d["id"] == home)
+        self.assertEqual((row["via"], row["name"]), (None, "iPhone"))
+        self.assertEqual(len(self.store.approved()), 1)
+
+    def test_return_home_drops_pending_trust_off(self):
+        key = self.link()
+        home = self.approved_dev()
+        tk = self.b_ticket(key)
+        self.assertEqual(len(self.store.pending()), 1)
+        st, page, cookies = self.req("GET", "/?tk=" + tk, {"X-Device": home})
+        self.assertEqual(st, 200)
+        self.assertNotIn('class="pending"', page)
+        self.assertEqual(self.cookie(cookies, "tdd"), home)
+        self.assertEqual(self.store.pending(), [])
+        self.assertEqual(self.store.find_via(B_ID, REF), home)
+
+    def test_return_home_existing_via_row_kept(self):
+        key = self.link()
+        old = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)   # gia' visto prima: non e' nuovo
+        home = self.approved_dev()
+        tk = self.b_ticket(key)
+        st, _p, cookies = self.req("GET", "/?tk=" + tk, {"Cookie": "tdd=" + home})
+        self.assertEqual((st, self.cookie(cookies, "tdd")), (200, home))
+        self.assertTrue(self.store.is_approved(old))
+
+    def test_no_alias_when_local_not_approved(self):
+        key = self.link()
+        tabdeck.PEERS.set_trust(B_ID, True)
+        stranger = devices.new_id()
+        tk = self.b_ticket(key)
+        minted = self.store.find_via(B_ID, REF)
+        st, _p, cookies = self.req("GET", "/?tk=" + tk, {"Cookie": "tdd=" + stranger})
+        self.assertEqual(st, 200)
+        self.assertEqual(self.cookie(cookies, "tdd"), minted)
+        self.assertTrue(self.store.is_approved(minted))
+        self.assertFalse(self.store.is_approved(stranger))
+
+    def test_switch_back_uses_alias_ref(self):
+        key = self.link()
+        home = self.approved_dev()
+        self.store.add_alias(home, B_ID, REF)
+        self.fake_peer({"url": "http://127.0.0.1:9999/?tk=" + "cd" * 16})
+        self.assertEqual(self.switch(home)[0], 200)
+        self.assertEqual(self.calls[0]["body"]["ref"], REF)
+
+    # --- pagina ---
+    def test_page_has_pcs_and_pcname(self):
+        self.link()
+        self.link(C_ID, "Vecchio", port=9998)
+        self.link("d" * 32, "Muto", port=9997)
+        tabdeck.PEERS.seen(B_ID, "Laptop", "127.0.0.1", 9999, "1.7.0")
+        tabdeck.PEERS.seen("d" * 32, "Muto", "127.0.0.1", 9997, "1.7.0")
+        tabdeck.PEER_UNLINKED.add("d" * 32)
+        self.clock[0] -= 61
+        tabdeck.PEERS.seen(C_ID, "Vecchio", "127.0.0.1", 9998, "1.7.0")     # visto 61 s fa
+        self.clock[0] += 61
+        dev = self.approved_dev()
+        st, page, _c = self.req("GET", "/", {"X-Token": TOKEN, "X-Device": dev})
+        self.assertEqual(st, 200)
+        self.assertEqual(self.js_global(page, "PCS"), [
+            {"id": A_ID, "name": "Desktop", "me": True, "on": True},
+            {"id": B_ID, "name": "Laptop", "on": True},
+            {"id": C_ID, "name": "Vecchio", "on": False},
+            {"id": "d" * 32, "name": "Muto", "on": False}])
+        self.assertEqual(self.js_global(page, "PCNAME"), "Desktop")
+        self.assertIsNone(self.js_global(page, "LOCALIN"))
+
+    def test_page_json_escapes_script_close(self):
+        self.link(name="</script><b>&")
+        tabdeck.ME = {"id": A_ID, "name": "__TOKEN__<!--"}
+        page = tabdeck.render_page(TOKEN, "")
+        self.assertNotIn("</script><b>", page)
+        self.assertIn("\\u003c/script\\u003e\\u003cb\\u003e\\u0026", page)       # U+2028: tolto da safe_name
+        self.assertIn('PCNAME = "__TOKEN__\\u003c!--"', page)      # nessun segnaposto riempito dentro i nomi
+        self.assertEqual(tabdeck.js_json({"a": "<>&\u2028\u2029"}), '{"a": "\\u003c\\u003e\\u0026\\u2028\\u2029"}')
+
+    def test_page_without_peers(self):
+        tabdeck.ME = tabdeck.PEERS = None
+        page = tabdeck.render_page(TOKEN, "")
+        self.assertIn("PCS = [], PCNAME = \"\", LOCALIN = null;", page)
+
+
+class DeviceAliasTest(unittest.TestCase):
+    def setUp(self):
+        self.path = os.path.join(tempfile.mkdtemp(), "devices.json")
+        self.store = devices.DeviceStore(self.path, fresh_install=True)
+        _st, self.home = self.store.admit(None, "127.0.0.1", UA, "iPhone")
+
+    def test_alias_attach_and_find_via(self):
+        self.assertTrue(self.store.add_alias(self.home, B_ID, REF))
+        self.assertEqual(self.store.find_via(B_ID, REF), self.home)
+        self.assertIsNone(self.store.find_via(C_ID, REF))
+        again = devices.DeviceStore(self.path, fresh_install=True)            # salvato sul disco
+        self.assertEqual(again.find_via(B_ID, REF), self.home)
+
+    def test_alias_needs_approved_and_valid(self):
+        self.assertFalse(self.store.add_alias(devices.new_id(), B_ID, REF))
+        self.assertFalse(self.store.add_alias(self.home, "x", REF))
+        self.assertFalse(self.store.add_alias(self.home, B_ID, "x"))
+        self.assertIsNone(self.store.find_via(B_ID, REF))
+
+    def test_alias_does_not_survive_remove(self):
+        self.store.add_alias(self.home, B_ID, REF)
+        self.store.remove(self.home)
+        self.assertIsNone(self.store.find_via(B_ID, REF))
+        dev = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)
+        self.assertNotEqual(dev, self.home)
+
+    def test_alias_survives_readmit(self):
+        self.store.add_alias(self.home, B_ID, REF)
+        self.store.admit(self.home, "127.0.0.1", UA, "iPhone")
+        self.assertEqual(self.store.find_via(B_ID, REF), self.home)
+        self.assertEqual(self.store.admit_via("127.0.0.1", UA, "X", B_ID, REF), self.home)
+        row = self.store.approved()[0]
+        self.assertEqual((row["via"], row["name"]), (None, "iPhone"))
+
+    def test_drop_pending(self):
+        p = self.store.pend_via("127.0.0.9", UA, "iPhone", B_ID, REF)
+        self.assertTrue(self.store.drop_pending(p))
+        self.assertEqual(self.store.pending(), [])
+        self.assertFalse(self.store.drop_pending(p))
+
+
+class HardeningTest(unittest.TestCase):
+    def setUp(self):
+        self.old_server = tabdeck.SERVER
+        tabdeck.SERVER = types.SimpleNamespace(server_address=("127.0.0.1", 0))   # 127.0.0.1 e' "la mia rete"
+
+    def tearDown(self):
+        tabdeck.SERVER = self.old_server
+
+    def test_peer_http_overall_deadline(self):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        stop = threading.Event()
+
+        def drip():
+            while not stop.is_set():
+                try:
+                    c, _a = srv.accept()
+                except OSError:
+                    return
+                try:
+                    c.recv(65536)
+                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n")
+                    for _ in range(50):
+                        if stop.is_set():
+                            break
+                        c.sendall(b" ")
+                        time.sleep(0.1)
+                except OSError:
+                    pass
+                finally:
+                    c.close()
+        th = threading.Thread(target=drip, daemon=True)
+        th.start()
+        try:
+            t = time.monotonic()
+            self.assertIsNone(tabdeck.peer_http("127.0.0.1", srv.getsockname()[1], "GET", "/hello", timeout=1.0))
+            self.assertLess(time.monotonic() - t, 1.5)
+        finally:
+            stop.set()
+            srv.close()
+
+    def test_peer_http_overall_deadline_header_drip(self):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        stop = threading.Event()
+
+        def drip():
+            try:
+                c, _a = srv.accept()
+            except OSError:
+                return
+            try:
+                c.recv(65536)
+                c.sendall(b"HTTP/1.1 200 OK\r\n")
+                for _ in range(50):
+                    if stop.is_set():
+                        break
+                    c.sendall(b"X-A: b\r\n")
+                    time.sleep(0.1)
+            except OSError:
+                pass
+            finally:
+                c.close()
+        threading.Thread(target=drip, daemon=True).start()
+        try:
+            t = time.monotonic()
+            self.assertIsNone(tabdeck.peer_http("127.0.0.1", srv.getsockname()[1], "GET", "/hello", timeout=1.0))
+            self.assertLess(time.monotonic() - t, 1.5)
+        finally:
+            stop.set()
+            srv.close()
+
+    def test_peer_tick_thread_start_failure_resets_busy(self):
+        old = (tabdeck.PAIR, tabdeck.PEERS, tabdeck.threading.Thread, dict(tabdeck._DISC))
+        d = tempfile.mkdtemp()
+        tabdeck.PEERS = peers.PeerStore(os.path.join(d, "p.json"))
+        tabdeck.PAIR = peers.Pairing(tabdeck.PEERS, A_ID, "Desktop", port=1)
+
+        class Boom:
+            def __init__(self, *a, **k):
+                pass
+
+            def start(self):
+                raise RuntimeError("can't start new thread")
+        try:
+            tabdeck._DISC.update(t=0, busy=False)
+            tabdeck.threading.Thread = Boom
+            with self.assertRaises(RuntimeError):
+                tabdeck.peer_tick("172.20.10.2")
+            self.assertFalse(tabdeck._DISC["busy"])
+        finally:
+            tabdeck.PAIR, tabdeck.PEERS, tabdeck.threading.Thread = old[:3]
+            tabdeck._DISC.clear()
+            tabdeck._DISC.update(old[3])
+
+
+if __name__ == "__main__":
+    unittest.main()
