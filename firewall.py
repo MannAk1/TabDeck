@@ -5,9 +5,11 @@ firewall da solo: fix_command() restituisce una riga da copiare ed eseguire a ma
 import ipaddress
 import json
 import os
+import re
 import subprocess
 import sys
 
+_QUOTES = re.compile("(['\u2018\u2019\u201a\u201b])")   # PowerShell chiude '...' anche con queste
 ISSUES = ("missing", "disabled", "wide", "noprogram", "program_mismatch", "duplicate")
 HOTSPOT_NET = ipaddress.ip_network("172.20.10.0/24")
 
@@ -151,7 +153,7 @@ def pick_profile(rules, port, subnet):
 def fix_command(port, python_path, profile, subnet):
     """Una riga PowerShell (da eseguire come amministratore) che sostituisce le regole 'TabDeck*' con una sola,
     limitata alla porta, alla rete e al Python di TabDeck. TabDeck non la esegue mai."""
-    prog = str(python_path).replace("'", "''")
+    prog = _QUOTES.sub(r"\1\1", str(python_path))
     return ("Remove-NetFirewallRule -DisplayName 'TabDeck*' -ErrorAction SilentlyContinue; "
             "New-NetFirewallRule -DisplayName 'TabDeck (TCP %d, hotspot)' -Direction Inbound -Action Allow "
             "-Protocol TCP -LocalPort %d -RemoteAddress %s -Profile %s -Program '%s'"

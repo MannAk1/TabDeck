@@ -85,6 +85,19 @@ class FixTest(unittest.TestCase):
         c = firewall.fix_command(8765, r"C:\O'Neil\pythonw.exe", "Private", "192.168.1.0/24")
         self.assertTrue(c.endswith(r"-Program 'C:\O''Neil\pythonw.exe'"))
 
+    def test_typographic_quotes_doubled(self):
+        import re
+        quotes = "'\u2018\u2019\u201a\u201b"
+        path = "C:\\Users\\O\u2019Neil\u2018x\u201ay\u201bz'w\\pythonw.exe"
+        c = firewall.fix_command(8765, path, "Private", "192.168.1.0/24")
+        quoted = c.split("-Program '", 1)[1]
+        self.assertTrue(quoted.endswith("'"))
+        body = quoted[:-1]
+        # ogni virgoletta e' raddoppiata: tolto il raddoppio si riavuto il percorso originale
+        self.assertEqual(re.sub("([%s])\\1" % quotes, r"\1", body), path)
+        # e nessuna resta singola (le coppie, rimosse, non lasciano virgolette)
+        self.assertEqual(re.sub("([%s])\\1" % quotes, "", body), re.sub("[%s]" % quotes, "", path))
+
     def test_pick_profile(self):
         self.assertEqual(firewall.pick_profile([rule(profile="Private")], 8765, "172.20.10.0/28"), "Private")
         self.assertEqual(firewall.pick_profile([], 8765, "172.20.10.0/28"), "Public")

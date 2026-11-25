@@ -278,7 +278,9 @@ if (Ask "Scegliere la rete di casa" @("Rete trovata: '$($net.name)' (scheda: $($
 # ---------------------------------------------------------------- 3. firewall
 # il Python che fara' partire TabDeck: la regola vale SOLO per lui (pythonw.exe, lo stesso del collegamento di avvio)
 $fwProg = Get-PythonW $(if ($py) { $py.exe } else { $null })
-$fwProgQ = $fwProg -replace "'", "''"
+# PowerShell chiude '...' anche con le virgolette tipografiche (U+2018 U+2019 U+201A U+201B): si raddoppiano tutte
+$fwQuotes = "['" + [char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B + "]"
+$fwProgQ = $fwProg -replace $fwQuotes, '$0$0'
 $fwAsked = Ask "Aprire TabDeck al telefono (firewall)" @("Creo la regola del firewall '$RuleName':", "connessioni in arrivo sulla porta TCP $Port, SOLO dalla rete $($net.net), SOLO su reti private, SOLO per il Python di TabDeck ($fwProg).", "Tolgo prima le regole di TabDeck gia' presenti (nome 'TabDeck*'), anche vecchie; le altre non le tocco.", "Windows chiedera' il permesso di amministratore.") @("Senza questa regola Windows blocca il telefono.", "Anche con la porta aperta, ogni richiesta deve avere la chiave segreta di TabDeck.")
 if ($fwAsked) {
     $admin += "Remove-NetFirewallRule -DisplayName 'TabDeck*' -ErrorAction SilentlyContinue"
