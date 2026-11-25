@@ -249,7 +249,8 @@ e nessuna pagina mescola due origini.
 | Rotta | Chi la chiama | Regole |
 |---|---|---|
 | `GET /hello` | ricerca in rete | Pubblica: `{app, id, name, ver, proto}`. Solo da `ALLOWED_NETS` (e 127.0.0.1). |
-| `POST /peer/hello` | lato B dell'abbinamento | Risponde solo se Collega e' aperto (2 min) verso l'ID del mittente, altrimenti 403. Non firmata (la chiave non esiste ancora). |
+| `POST /peer/hello` | lato B dell'abbinamento | `{proto, id, name, port, commit}`: risponde (pubblica e nonce di A) solo se Collega e' aperto (2 min) verso l'ID del mittente, altrimenti 403. Non firmata (la chiave non esiste ancora). |
+| `POST /peer/reveal` | lato B dell'abbinamento | `{id, pub, nonce}` dopo la risposta a `/peer/hello`: `{ok: true}` solo se tornano con l'impegno, altrimenti 403. Non firmata, stesse regole di `/peer/hello`. |
 | `POST /peer/confirm`, `/peer/cancel` | abbinamento | Firmate con la chiave del tentativo in corso (`Pairing.pending_key`) o, se il collegamento e' gia' salvato, con quella salvata (conferma ripetuta = ok). |
 | `GET /peer/status` | Schema, verifica dell'IP | Firmata; `{name, devices:[{ref,name,active,last,pending}]}`: mai ID, token, chiavi o indirizzi. |
 | `POST /peer/ticket` | `/switch` dell'altro PC | Firmata; vedi sotto. |
@@ -264,20 +265,27 @@ corpo <= 4 KB, risposta letta <= 64 KB.
 - **Finestra di 2 minuti** (`PAIR_WINDOW`) aperta da **Collega** su ognuno dei due PC; un solo tentativo per volta. Fuori
   dalla finestra le rotte di abbinamento rispondono 403.
 - **Ruoli**: A riceve `/peer/hello`, B lo manda; manda il PC con l'ID **maggiore** (confronto delle stringhe). B rimanda
-  l'hello ogni secondo (`_hello_loop`) finche' A risponde.
+  l'hello ogni secondo (`_hello_loop`) finche' A risponde, poi `/peer/reveal` ogni secondo finche' A lo accetta.
+- **Impegno prima dei valori** (tre passi): 1) B manda solo `commit` = SHA-256(`tabdeck-commit-v1` + (lunghezza a 2 byte + valore)
+  di idB, pubB, nonceB); 2) A risponde con pubA e nonceA; 3) B rivela pubB e nonceB, A controlla che tornino con l'impegno
+  (`compare_digest`). Cosi' ognuno dei due riceve i valori dell'altro solo dopo aver fissato i suoi. A ricava chiave e codice al
+  passo 3; B al passo 2, ma mostra il codice solo dopo l'ok al passo 3. Un hello con un impegno diverso nello stesso tentativo e'
+  rifiutato; lo stesso hello (o la stessa rivelazione) ripetuto ha la stessa risposta.
 - **Scambio**: Diffie-Hellman nel gruppo RFC 7919 **ffdhe3072** (g = 2), solo `secrets` e `pow`. Pubbliche da 384 byte
   big-endian, nonce da 16 byte; ogni pubblica ricevuta e' validata (1 < x < p-1 e x^q mod p == 1). Chiave = HKDF-SHA256
   (ikm = segreto, salt = nonceA+nonceB, info = `tabdeck-peer-v1`+idA+idB). Gli esponenti privati sono nuovi a ogni
   tentativo e non si salvano mai.
 - **Codice (SAS)**: 6 cifre da HMAC-SHA256(chiave, `"sas"` + trascrizione); trascrizione = `tabdeck-pair-v1` + (lunghezza a 2
-  byte + valore) di idA, idB, pubA, pubB, nonceA, nonceB. Chi si mettesse in mezzo ottiene codici diversi sui due PC (1
-  su 10^6 per forzarlo per tentativo). L'utente preme **Approva su entrambi** solo se coincidono.
+  byte + valore) di idA, idB, pubA, pubB, nonceA, nonceB. Chi si mettesse in mezzo deve scegliere i suoi valori verso ciascun
+  PC prima di conoscere quelli casuali di quel PC (l'impegno), quindi non puo' provarne molti finche' i codici coincidono:
+  ottiene codici uguali solo per caso, 1 volta su 10^6 per tentativo. L'utente preme **Approva su entrambi** solo se coincidono.
 - **Conferma legata al ruolo**: dopo Approva ogni PC manda `POST /peer/confirm` con HMAC(chiave, `"confirm"` + ruolo + trascrizione),
   ruolo A o B del **mittente**: la conferma di un PC rimandata a lui stesso non vale. Il ciclo di invio riprova ogni secondo
   fino alla scadenza. Il collegamento si salva (`PeerStore.add`, fiducia spenta) solo quando **questo PC ha approvato e l'altro ha
   confermato**; prima non c'e' niente su disco. Un MAC sbagliato chiude il tentativo.
-- **Fallimenti**: rifiuto, annullo (anche dell'altro PC), scadenza, pubblica non valida, MAC sbagliato: 3 in 10 minuti
-  sospendono l'abbinamento per 30 minuti (**Riprendi** nella finestra).
+- **Fallimenti**: rifiuto, annullo (anche dell'altro PC) o scadenza quando c'e' gia' una chiave, pubblica non valida, rivelazione
+  che non torna con l'impegno o cambiata, MAC sbagliato: 3 in 10 minuti sospendono l'abbinamento per 30 minuti (**Riprendi** nella
+  finestra). Messaggi malformati e Annulla prima che l'altro PC abbia risposto non contano.
 
 ### Messaggi firmati (dopo l'abbinamento)
 - Richiesta: `X-Peer` (ID del mittente), `X-Ts` (secondi), `X-Sig` = HMAC-SHA256(chiave, metodo \n percorso \n ts \n mittente \n
@@ -363,8 +371,10 @@ un PC non collegato sparisce dall'elenco dopo 3 minuti senza risposte. Niente br
   chiavi e ID dei dispositivi non viaggiano tra PC, i biglietti sono monouso, di 30 s e legati a IP e famiglia (il legame all'IP non
   e' un'autenticazione: ferma il riuso, non chi puo' falsificare l'indirizzo sulla stessa rete), le risposte sono firmate. HTTPS per tutta
   l'app sarebbe un progetto a parte.
-- **L'abbinamento regge solo se si confrontano i codici**: un intruso che si mette in mezzo durante Collega ha 1 probabilita' su un
-  milione per tentativo di ottenere codici uguali; 3 fallimenti in 10 minuti sospendono tutto per 30 minuti.
+- **L'abbinamento regge solo se si confrontano i codici**: un intruso che si mette in mezzo durante Collega (per esempio
+  rispondendo per primo alla ricerca) deve fissare i suoi valori prima di vedere quelli dei due PC (impegno + rivelazione), quindi
+  ottiene codici uguali solo per caso, 1 probabilita' su un milione per tentativo, senza poterne provare altri nello stesso
+  tentativo; 3 fallimenti in 10 minuti sospendono tutto per 30 minuti.
 - **Fiducia accesa = fidarsi dell'altro PC**: un PC collegato con fiducia accesa puo' far entrare senza codice un dispositivo che
   dichiara di essere approvato da lui (sceglie lui IP e nome). Accenderla solo per PC propri.
 - Un PC collegato puo' leggere lo stato dei dispositivi (nomi, attivita') e chiedere biglietti; non ha rotte per comandare questo PC ne'

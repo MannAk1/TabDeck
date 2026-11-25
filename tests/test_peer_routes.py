@@ -151,7 +151,12 @@ class PeerRoutesTest(unittest.TestCase):
         self.assertEqual(self.b_pair.open(A_ID, "127.0.0.1", tabdeck.PORT), "send")
         self.assertEqual(tabdeck.pair_start(B_ID), "wait")
         reply = self.b_call("POST", "/peer/hello", self.b_pair.make_hello())
-        sas_b = self.b_pair.on_hello_reply(reply)
+        reveal = self.b_pair.on_hello_reply(reply)
+        self.assertIsNotNone(reveal)
+        self.assertIsNone(tabdeck.PAIR.state()["sas"])      # A: no code before the reveal
+        r = self.b_call("POST", "/peer/reveal", reveal)
+        self.assertEqual(r, {"ok": True})
+        sas_b = self.b_pair.on_reveal_reply(r)
         self.assertIsNotNone(sas_b)
         self.assertEqual(tabdeck.PAIR.state()["sas"], sas_b)
         # B approva e manda la sua conferma firmata con la chiave del tentativo
@@ -177,12 +182,55 @@ class PeerRoutesTest(unittest.TestCase):
     def test_cancel_signed_with_pending_key(self):
         self.b_pair.open(A_ID, "127.0.0.1", tabdeck.PORT)
         tabdeck.pair_start(B_ID)
-        self.b_pair.on_hello_reply(self.b_call("POST", "/peer/hello", self.b_pair.make_hello()))
+        rev = self.b_pair.on_hello_reply(self.b_call("POST", "/peer/hello", self.b_pair.make_hello()))
+        self.b_pair.on_reveal_reply(self.b_call("POST", "/peer/reveal", rev))
         self.assertIsNone(self.b_call("POST", "/peer/cancel", {"id": B_ID}, os.urandom(32)))
         self.assertIsNotNone(tabdeck.PAIR.state())
         r = self.b_call("POST", "/peer/cancel", {"id": B_ID}, self.b_pair.pending_key(A_ID))
         self.assertEqual(r, {"ok": True})
         self.assertIsNone(tabdeck.PAIR.state())
+
+    def test_reveal_route_gated(self):
+        self.b_pair.open(A_ID, "127.0.0.1", tabdeck.PORT)
+        self.b_pair.make_hello()
+        rev = self.b_pair._reveal_msg(self.b_pair._att)
+        hdr = {"Content-Type": "application/json"}
+        self.assertEqual(self.raw("POST", "/peer/reveal", hdr, json.dumps(rev).encode())[0], 403)   # no window
+        tabdeck.pair_start(B_ID)
+        self.assertEqual(self.raw("POST", "/peer/reveal", hdr, json.dumps(rev).encode())[0], 403)   # no hello
+        self.assertEqual(self.raw("POST", "/peer/reveal", hdr, b"{nope")[0], 403)
+        self.assertEqual(self.raw("POST", "/peer/reveal", hdr, b"x" * (tabdeck.PEER_BODY_MAX + 1))[0], 413)
+        self.assertEqual(self.raw("GET", "/peer/reveal")[0], 404)
+        self.assertEqual(tabdeck.PAIR.fails(), 0)
+        self.assertIsNone(tabdeck.PAIR.state()["sas"])
+
+    def test_sender_loop_hello_then_reveal(self):
+        """This PC is B (larger id): pair_start's thread sends hello until A answers, then reveal until ok."""
+        a_store = peers.PeerStore(os.path.join(tempfile.mkdtemp(), "a.json"))
+        a_pair = peers.Pairing(a_store, "0" * 32, "Small", port=7777)
+        tabdeck.ME = {"id": B_ID, "name": "Laptop"}
+        tabdeck.PAIR = peers.Pairing(tabdeck.PEERS, B_ID, "Laptop", port=tabdeck.PORT)
+        a_pair.open(B_ID)
+        sent = []
+
+        def fake(ip, port, method, path, body=None, key=None, peer_id=None, timeout=None, me_id=None):
+            sent.append(path)
+            if len(sent) == 1:
+                return None                                   # first hello lost: must be resent
+            if path == "/peer/hello":
+                return a_pair.on_hello(body, "127.0.0.5")
+            if path == "/peer/reveal":
+                if sent.count("/peer/reveal") == 1:
+                    return None                               # first reveal lost too
+                return a_pair.on_reveal(body, "127.0.0.5")
+            return None
+        tabdeck.PEER_HTTP = fake
+        self.assertEqual(tabdeck.pair_start("0" * 32, "127.0.0.1", 7777), "send")
+        deadline = time.time() + 10
+        while not (tabdeck.PAIR.state() or {}).get("sas") and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(tabdeck.PAIR.state()["sas"], a_pair.state()["sas"])
+        self.assertEqual(sent, ["/peer/hello", "/peer/hello", "/peer/reveal", "/peer/reveal"])
 
     def test_signed_status_requires_valid_sig(self):
         key = self.link()

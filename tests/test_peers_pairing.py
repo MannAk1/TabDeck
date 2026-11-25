@@ -1,3 +1,4 @@
+import hashlib
 import os
 import shutil
 import sys
@@ -34,13 +35,22 @@ class PairingBase(unittest.TestCase):
         self.pb = peers.Pairing(self.store_b, ID_B, "Portatile", now=self.clock, port=PORT_B)
 
     def exchange(self):
-        """Both users click Collega; B sends hello, A replies. Returns (sas_a, sas_b)."""
+        """Both users click Collega; B sends hello (commit), A replies, B reveals. Returns (sas_a, sas_b)."""
         self.assertEqual(self.pa.open(ID_B), "wait")
         self.assertEqual(self.pb.open(ID_A, IP_A, PORT_A), "send")
         reply = self.pa.on_hello(self.pb.make_hello(), IP_B)
         self.assertIsNotNone(reply)
-        sas_b = self.pb.on_hello_reply(reply)
+        reveal = self.pb.on_hello_reply(reply)
+        self.assertIsNotNone(reveal)
+        self.assertEqual(self.pa.on_reveal(reveal, IP_B), {"ok": True})
+        sas_b = self.pb.on_reveal_reply({"ok": True})
         return self.pa.state()["sas"], sas_b
+
+    def fail_with_key(self):
+        """One counted failure on both sides: full exchange, then both refuse."""
+        self.exchange()
+        self.pa.refuse()
+        self.pb.refuse()
 
     def assertNothingStored(self):
         self.assertIsNone(self.store_a.get(ID_B))
@@ -141,19 +151,23 @@ class FlowTests(PairingBase):
         self.assertIsNone(self.pb.pending_key("c" * 32))
 
     def test_invalid_pub_rejected(self):
+        bad = (1).to_bytes(384, "big")
+        nonce = b"\x07" * 16
         self.pa.open(ID_B)
-        self.pb.open(ID_A, IP_A, PORT_A)
-        hello = self.pb.make_hello()
-        hello["pub"] = (1).to_bytes(384, "big").hex()
-        self.assertIsNone(self.pa.on_hello(hello, IP_B))
-        self.assertEqual(self.pa.fails(), 1)
+        hello = {"proto": 1, "id": ID_B, "name": "x", "port": PORT_B, "commit": peers.commitment(ID_B, bad, nonce)}
+        self.assertIsNotNone(self.pa.on_hello(hello, IP_B))
+        self.assertIsNone(self.pa.on_reveal({"id": ID_B, "pub": bad.hex(), "nonce": nonce.hex()}, IP_B))
+        self.assertEqual(self.pa.fails(), 1)                 # commit matches, the pub itself is invalid
         self.assertIsNone(self.pa.state()["sas"])
+        self.assertIsNone(self.pa.pending_key(ID_B))
         # same on B's side for a bad reply
-        reply = self.pa.on_hello(self.pb.make_hello(), IP_B)
-        reply["pub"] = (1).to_bytes(384, "big").hex()
+        self.pb.open(ID_A, IP_A, PORT_A)
+        self.pb.make_hello()
+        reply = {"proto": 1, "id": ID_A, "name": "Fisso", "pub": bad.hex(), "nonce": nonce.hex()}
         self.assertIsNone(self.pb.on_hello_reply(reply))
         self.assertEqual(self.pb.fails(), 1)
         self.assertIsNone(self.pb.pending_key(ID_A))
+        self.assertIsNone(self.pb.make_reveal())
 
     def test_malformed_hello_never_raises(self):
         self.pa.open(ID_B)
@@ -161,18 +175,44 @@ class FlowTests(PairingBase):
         good = self.pb.make_hello()
         bad = [None, 1, "x", [], {},
                dict(good, proto=2), dict(good, proto="1"), dict(good, id="F" * 32), dict(good, id=None),
+               dict(good, id=ID_B + "\n"),
                dict(good, port=0), dict(good, port=70000), dict(good, port=True), dict(good, port="8766"),
-               dict(good, pub=good["pub"][:-2]), dict(good, pub=good["pub"].upper()), dict(good, pub=5),
-               dict(good, pub=" " + good["pub"][1:]), dict(good, nonce="zz" * 16), dict(good, nonce="00" * 15),
+               dict(good, commit=good["commit"][:-2]), dict(good, commit=good["commit"].upper()),
+               dict(good, commit=5), dict(good, commit=good["commit"] + "\n"), dict(good, commit=None),
                dict(good, name=123)]
         for m in bad:
             self.assertIsNone(self.pa.on_hello(m, IP_B))
-            self.pa.resume()
-            self.pa.open(ID_B)
         self.assertIsNone(self.pa.on_hello(good, None))
-        self.pa.resume()
-        self.pa.open(ID_B)
+        self.assertEqual(self.pa.fails(), 0)                 # malformed: ignored, never counted
         self.assertIsNotNone(self.pa.on_hello(good, IP_B))
+
+    def test_malformed_reveal_never_raises_nor_counts(self):
+        self.pa.open(ID_B)
+        self.pb.open(ID_A, IP_A, PORT_A)
+        good = self.pb.on_hello_reply(self.pa.on_hello(self.pb.make_hello(), IP_B))
+        bad = [None, 1, "x", [], {}, dict(good, id="F" * 32), dict(good, id=None),
+               dict(good, pub=good["pub"][:-2]), dict(good, pub=good["pub"].upper()), dict(good, pub=5),
+               dict(good, pub=good["pub"] + "\n"), dict(good, nonce="zz" * 16), dict(good, nonce="00" * 15),
+               dict(good, nonce=good["nonce"] + "\n")]
+        for m in bad:
+            self.assertIsNone(self.pa.on_reveal(m, IP_B))
+        self.assertIsNone(self.pa.on_reveal(good, "192.168.137.9"))   # other IP than the hello
+        self.assertEqual(self.pa.fails(), 0)
+        self.assertIsNone(self.pa.state()["sas"])
+        self.assertEqual(self.pa.on_reveal(good, IP_B), {"ok": True})
+
+    def test_malformed_reply_never_raises(self):
+        self.pa.open(ID_B)
+        self.pb.open(ID_A, IP_A, PORT_A)
+        good = self.pa.on_hello(self.pb.make_hello(), IP_B)
+        for m in [None, 1, "x", [], {}, dict(good, proto=2), dict(good, id=ID_A + "\n"), dict(good, name=1),
+                  dict(good, pub=good["pub"] + "\n"), dict(good, nonce=None)]:
+            self.assertIsNone(self.pb.on_hello_reply(m))
+        self.assertEqual(self.pb.fails(), 0)
+        self.assertIsNotNone(self.pb.on_hello_reply(good))
+        for r in [None, {}, {"ok": 1}, {"ok": "true"}, []]:
+            self.assertIsNone(self.pb.on_reveal_reply(r))
+        self.assertIsNone(self.pb.state()["sas"])
 
     def test_duplicate_hello_same_reply_other_hello_refused(self):
         self.pa.open(ID_B)
@@ -184,7 +224,140 @@ class FlowTests(PairingBase):
         other = peers.Pairing(peers.PeerStore(os.path.join(self.dir, "x.json")), ID_B, "Impostor", port=1)
         other.open(ID_A, IP_A, PORT_A)
         self.assertIsNone(self.pa.on_hello(other.make_hello(), "192.168.137.9"))
-        self.assertEqual(self.pb.on_hello_reply(r1), self.pa.state()["sas"])
+        self.assertIsNone(self.pa.on_hello(other.make_hello(), IP_B))     # changed commit, same attempt
+        self.assertIsNone(self.pa.on_hello(dict(hello, commit=other.make_hello()["commit"]), IP_B))
+        self.assertEqual(self.pa.on_hello(hello, IP_B), r1)
+        rev = self.pb.on_hello_reply(r1)
+        self.assertEqual(self.pa.on_reveal(rev, IP_B), {"ok": True})
+        self.assertEqual(self.pb.on_reveal_reply({"ok": True}), self.pa.state()["sas"])
+
+    def test_hello_carries_only_a_commitment(self):
+        self.pb.open(ID_A, IP_A, PORT_A)
+        hello = self.pb.make_hello()
+        self.assertEqual(set(hello), {"proto", "id", "name", "port", "commit"})
+        a = self.pb._att
+        self.assertEqual(hello["commit"], peers.commitment(ID_B, a["pub"], a["nonce"]))
+        self.assertNotIn(a["pub"].hex(), repr(hello))
+        self.assertNotIn(a["nonce"].hex(), repr(hello))
+        self.assertIsNone(self.pb.make_reveal())             # nothing to reveal before A has answered
+
+    def test_commitment_encoding(self):
+        pub, n = b"\x05" * 384, b"\x09" * 16
+        raw = b"tabdeck-commit-v1" + (32).to_bytes(2, "big") + ID_B.encode() + (384).to_bytes(2, "big") + pub + \
+            (16).to_bytes(2, "big") + n
+        self.assertEqual(peers.commitment(ID_B, pub, n), hashlib.sha256(raw).hexdigest())
+
+    def test_sas_hidden_until_reveal_accepted(self):
+        self.pa.open(ID_B)
+        self.pb.open(ID_A, IP_A, PORT_A)
+        reveal = self.pb.on_hello_reply(self.pa.on_hello(self.pb.make_hello(), IP_B))
+        self.assertIsNone(self.pa.state()["sas"])            # A: no key before the reveal
+        self.assertIsNone(self.pa.pending_key(ID_B))
+        self.assertIsNone(self.pa.approve())
+        self.assertIsNone(self.pb.state()["sas"])            # B: key derived but not shown yet
+        self.assertIsNone(self.pb.pending_key(ID_A))
+        self.assertIsNone(self.pb.approve())
+        self.assertEqual(self.pb.make_reveal(), reveal)
+        self.assertEqual(self.pa.on_reveal(reveal, IP_B), {"ok": True})
+        self.assertEqual(self.pa.on_reveal(reveal, IP_B), {"ok": True})   # idempotent resend
+        sas_b = self.pb.on_reveal_reply({"ok": True})
+        self.assertEqual(sas_b, self.pa.state()["sas"])
+        self.assertEqual(self.pb.state()["sas"], sas_b)
+        self.assertEqual(self.pb.on_reveal_reply({"ok": True}), sas_b)
+        self.assertEqual(self.pa.pending_key(ID_B), self.pb.pending_key(ID_A))
+        self.assertIsNone(self.pa._att["priv"])
+        self.assertIsNone(self.pb._att["priv"])
+
+    def test_reveal_before_hello_or_other_target_refused_without_failure(self):
+        self.pa.open(ID_B)
+        self.pb.open(ID_A, IP_A, PORT_A)
+        self.pb.make_hello()
+        rev = self.pb._reveal_msg(self.pb._att)
+        self.assertIsNone(self.pa.on_reveal(rev, IP_B))      # no hello yet
+        self.assertIsNone(self.pa.on_reveal(dict(rev, id="c" * 32), IP_B))
+        self.assertEqual(self.pa.fails(), 0)
+        self.pa.open("c" * 32)                                # window towards another PC
+        self.assertIsNone(self.pa.on_reveal(rev, IP_B))
+        self.assertEqual(self.pa.fails(), 0)
+        self.assertIsNone(self.pb.on_reveal({"id": ID_A}, IP_A))   # B never accepts reveals
+
+    def test_reveal_not_matching_commit_rejected_and_counted(self):
+        self.pa.open(ID_B)
+        self.pb.open(ID_A, IP_A, PORT_A)
+        rev = self.pb.on_hello_reply(self.pa.on_hello(self.pb.make_hello(), IP_B))
+        _, other_pub = peers.keypair()
+        for wrong in (dict(rev, nonce="00" * 16), dict(rev, pub=other_pub.hex())):
+            self.assertIsNone(self.pa.on_reveal(wrong, IP_B))
+        self.assertEqual(self.pa.fails(), 2)
+        self.assertIsNone(self.pa.state()["sas"])
+        self.assertIsNone(self.pa.pending_key(ID_B))
+        self.assertEqual(self.pa.on_reveal(rev, IP_B), {"ok": True})   # the real one still works
+
+    def test_changed_reveal_after_key_refused_and_counted(self):
+        sas_a, _ = self.exchange()
+        rev = self.pb.make_reveal()
+        self.assertIsNone(self.pa.on_reveal(dict(rev, nonce="00" * 16), IP_B))
+        self.assertEqual(self.pa.fails(), 1)
+        self.assertEqual(self.pa.state()["sas"], sas_a)      # the attempt keeps its key
+        self.assertEqual(self.pa.on_reveal(rev, IP_B), {"ok": True})
+
+    def test_changed_reply_refused_by_b(self):
+        self.pa.open(ID_B)
+        self.pb.open(ID_A, IP_A, PORT_A)
+        reply = self.pa.on_hello(self.pb.make_hello(), IP_B)
+        rev = self.pb.on_hello_reply(reply)
+        self.assertEqual(self.pb.on_hello_reply(reply), rev)
+        self.assertIsNone(self.pb.on_hello_reply(dict(reply, nonce="00" * 16)))
+
+    def test_mitm_cannot_grind_matching_codes(self):
+        """M sits between A and B (e.g. it won the discovery race). It runs one honest-looking pairing with A
+        (pretending to be B) and one with B (pretending to be A). It can compute SAS_A before talking to B, but
+        must choose its reply to B before B reveals pubB/nonceB, and B accepts only its first reply."""
+        store_m = peers.PeerStore(os.path.join(self.dir, "m.json"), now=self.clock)
+        m_as_b = peers.Pairing(store_m, ID_B, "Portatile", now=self.clock, port=PORT_B)
+        m_as_a = peers.Pairing(store_m, ID_A, "Fisso", now=self.clock, port=PORT_A)
+        IP_M = "192.168.137.9"
+        self.pa.open(ID_B)
+        self.pb.open(ID_A, IP_M, PORT_A)
+        m_as_b.open(ID_A, IP_A, PORT_A)
+        m_as_a.open(ID_B)
+        # leg M <-> A: M knows SAS_A as soon as A answers
+        rev_m = m_as_b.on_hello_reply(self.pa.on_hello(m_as_b.make_hello(), IP_M))
+        self.assertEqual(self.pa.on_reveal(rev_m, IP_M), {"ok": True})
+        sas_a = m_as_b.on_reveal_reply({"ok": True})
+        self.assertEqual(sas_a, self.pa.state()["sas"])
+        # leg B <-> M: all M sees from B before replying is a hash commitment
+        hello_b = self.pb.make_hello()
+        self.assertNotIn("pub", hello_b)
+        self.assertNotIn("nonce", hello_b)
+        reply_m = m_as_a.on_hello(hello_b, IP_B)
+        rev_b = self.pb.on_hello_reply(reply_m)
+        self.assertIsNotNone(rev_b)
+        # now that nonceB is out, grinding M's reply is useless: B refuses every other reply
+        base = int(reply_m["nonce"], 16)
+        for k in range(1, 100001):
+            self.assertIsNone(self.pb.on_hello_reply(dict(reply_m, nonce="%032x" % ((base + k) % (1 << 128)))))
+        # and B's real reveal can't be swapped on A's leg either (A already holds M's commit)
+        self.assertIsNone(self.pa.on_reveal(rev_b, IP_B))
+        self.assertEqual(m_as_a.on_reveal(rev_b, IP_B), {"ok": True})
+        sas_b = self.pb.on_reveal_reply({"ok": True})
+        self.assertEqual(sas_b, m_as_a.state()["sas"])
+        self.assertNotEqual(sas_a, sas_b)                    # equal only by a 1-in-10^6 chance
+
+    def test_refuse_before_key_not_counted(self):
+        self.pa.open(ID_B)
+        self.assertTrue(self.pa.refuse())
+        self.pb.open(ID_A, IP_A, PORT_A)
+        self.pa.open(ID_B)
+        self.pa.on_hello(self.pb.make_hello(), IP_B)         # hello received, still no key on A
+        self.assertTrue(self.pa.refuse())
+        self.assertTrue(self.pb.refuse())
+        self.assertEqual((self.pa.fails(), self.pb.fails()), (0, 0))
+        self.pa.open(ID_B)
+        self.clock.t += peers.PAIR_WINDOW + 1                # timeout without a key: not counted either
+        self.pa.expire()
+        self.assertIsNone(self.pa.state())
+        self.assertEqual(self.pa.fails(), 0)
 
     def test_approve_before_key_returns_none(self):
         self.pa.open(ID_B)
@@ -247,8 +420,8 @@ class RoleTests(PairingBase):
 
 class LockTests(PairingBase):
     def fail_once(self):
-        self.pb.open(ID_A, IP_A, PORT_A)
-        self.pb.refuse()
+        self.fail_with_key()
+        self.pa.resume()
 
     def test_lock_after_3_failures(self):
         for _ in range(3):
@@ -268,10 +441,10 @@ class LockTests(PairingBase):
         self.assertEqual(self.pb.open(ID_A, IP_A, PORT_A), "send")
 
     def test_lock_refuses_hello(self):
-        self.pa.open(ID_B)
         for _ in range(3):
-            self.pa.refuse()
-            self.pa.open(ID_B)
+            self.fail_with_key()
+            self.pb.resume()
+        self.assertEqual(self.pa.open(ID_B), "locked")
         self.pb.open(ID_A, IP_A, PORT_A)
         self.assertIsNone(self.pa.on_hello(self.pb.make_hello(), IP_B))
 

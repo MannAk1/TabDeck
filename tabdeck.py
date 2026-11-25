@@ -4515,6 +4515,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/peer/hello":    # abbinamento: risponde solo con Collega aperto verso quel PC
             reply = PAIR.on_hello(_json_dict(raw), ip)
             return self._peer_json(200, reply) if reply is not None else self._send(403, "403 Forbidden")
+        if u.path == "/peer/reveal":   # abbinamento, passo 3: B rivela i valori del suo impegno
+            reply = PAIR.on_reveal(_json_dict(raw), ip)
+            return self._peer_json(200, reply) if reply is not None else self._send(403, "403 Forbidden")
         # da qui tutto firmato: X-Peer (mittente), X-Ts, X-Sig
         sender, ts, sig = self.headers.get("X-Peer"), self.headers.get("X-Ts") or "", self.headers.get("X-Sig") or ""
         if not peers.valid_id(sender) or sender == ME["id"] or not _TS_RE.match(ts) or not _SIG_RE.match(sig):
@@ -4655,7 +4658,7 @@ def open_on_tablet(adb, url, serial):
 
 
 # ---------------------------------------------------------------------------
-# ALTRI PC COLLEGATI: ricerca in rete (/hello), abbinamento (/peer/hello, /peer/confirm, /peer/cancel) e
+# ALTRI PC COLLEGATI: ricerca in rete (/hello), abbinamento (/peer/hello, /peer/reveal, /peer/confirm, /peer/cancel) e
 # richieste firmate tra PC (/peer/status, /peer/ticket, /peer/unlink). Le rotte /peer/* non usano il token:
 # valgono solo dalla rete dell'hotspot e (dopo l'abbinamento) solo con una firma valida; anche le risposte sono
 # firmate e chi chiama scarta quelle senza firma giusta come se l'altro PC fosse spento. Gli ID dei dispositivi
@@ -4664,8 +4667,8 @@ def open_on_tablet(adb, url, serial):
 PEER_BODY_MAX = 4096       # corpo massimo di una richiesta /peer/*
 PEER_RESP_MAX = 65536      # risposta massima letta dall'altro PC
 PEER_ACTIVE_S = 10         # un dispositivo e' "attivo" se visto negli ultimi 10 s (come nella finestra)
-PEER_ROUTES = {("GET", "/hello"), ("POST", "/peer/hello"), ("POST", "/peer/confirm"), ("POST", "/peer/cancel"),
-               ("POST", "/peer/ticket"), ("GET", "/peer/status"), ("POST", "/peer/unlink")}
+PEER_ROUTES = {("GET", "/hello"), ("POST", "/peer/hello"), ("POST", "/peer/reveal"), ("POST", "/peer/confirm"),
+               ("POST", "/peer/cancel"), ("POST", "/peer/ticket"), ("GET", "/peer/status"), ("POST", "/peer/unlink")}
 PEER_PENDING_ROUTES = ("/peer/confirm", "/peer/cancel")       # firmate con la chiave del tentativo in corso
 SIGCHECK = peers.SigCheck(time.time)      # firme delle richieste in arrivo
 RESP_CHECK = peers.SigCheck(time.time)    # firme delle risposte dell'altro PC
@@ -5033,16 +5036,22 @@ def _pair_thread(name, target, fn, *args):
 
 
 def _hello_loop(target):
-    """Lato B: manda /peer/hello ogni secondo finche' A risponde (codice pronto) o il tentativo finisce."""
+    """Lato B: manda /peer/hello (l'impegno) ogni secondo finche' A risponde, poi /peer/reveal ogni secondo
+    finche' A lo accetta (codice pronto su entrambi), o finche' il tentativo finisce."""
     while not _STOP.is_set():
         st = PAIR.state()
         if st is None or st["target"] != target or st["role"] != "send" or st["sas"]:
             return
-        hello = PAIR.make_hello()
-        if hello is not None and st["ip"]:
-            r = PEER_HTTP(st["ip"], st["port"], "POST", "/peer/hello", hello)
-            if r is not None and PAIR.on_hello_reply(r):
-                return
+        if st["ip"]:
+            rev = PAIR.make_reveal()
+            if rev is None:
+                hello = PAIR.make_hello()
+                r = PEER_HTTP(st["ip"], st["port"], "POST", "/peer/hello", hello) if hello is not None else None
+                rev = PAIR.on_hello_reply(r) if r is not None else None
+            if rev is not None:
+                r = PEER_HTTP(st["ip"], st["port"], "POST", "/peer/reveal", rev)
+                if r is not None and PAIR.on_reveal_reply(r):
+                    return
         _STOP.wait(1)
 
 

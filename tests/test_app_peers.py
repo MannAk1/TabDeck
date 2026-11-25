@@ -83,9 +83,8 @@ class AppPeersTest(unittest.TestCase):
         self.assertEqual(tabdeck.PAIR.open(B_ID, "10.0.0.6", 8765), "wait")
         st = self.app.pair_state()
         self.assertEqual(st["target"], B_ID)
-        for _ in range(peers.PAIR_FAILS):
-            tabdeck.PAIR.open(B_ID)
-            tabdeck.PAIR.refuse()
+        for _ in range(peers.PAIR_FAILS):         # failures that count (e.g. a wrong confirm MAC)
+            tabdeck.PAIR._fail()
         st = self.app.pair_state()
         self.assertEqual(st, {"locked": self.t[0] + peers.PAIR_LOCK})
         self.app.pair_resume()
