@@ -85,6 +85,121 @@ def peer_rows_view(rows, pair_state, now):
     return out
 
 
+# --- Schema: disegno dei collegamenti (PC in alto, dispositivi sotto il PC dove sono adesso) ---
+SCHEMA_COLOR = {"active": OK, "idle": DIM, "pending": WARN}
+SCHEMA_STATE = {"active": "attivo", "idle": "inattivo", "pending": "in attesa"}
+OFFLINE_TEXT = "non raggiungibile"
+_S_PAD, _S_GAP, _S_PC_H, _S_DEV_H, _S_DEV_GAP, _S_MIN_COL = 8, 10, 40, 36, 8, 90
+
+
+def _fit(text, width):
+    """Testo che sta in `width` pixel (circa 7 px a carattere), mai piu' di 40 caratteri."""
+    n = max(1, min(PCS_NAME_MAX, int(width // 7)))
+    text = str(text)[:PCS_NAME_MAX]
+    return text if len(text) <= n else text[:max(1, n - 1)] + "…"
+
+
+def _schema_geom(data, w, h):
+    """-> (forme, bersagli). Forme in ordine di disegno: ("line"|"dash", x0, y0, x1, y1, colore),
+    ("box"|"dot", x0, y0, x1, y1, colore), ("text", x, y, testo, colore). Bersagli: (x0, y0, x1, y1, indice in
+    data["devices"]) per il clic. Niente fuori da (0, 0, w, h)."""
+    lines, boxes, texts, targets = [], [], [], []
+    if w < 2 * _S_PAD + 40 or h < 2 * _S_PAD + _S_PC_H:
+        return [], []
+    pcs = [{"id": "me", "name": (data.get("me") or {}).get("name") or "Questo PC", "online": True}]
+    pcs += list(data.get("pcs") or [])
+    n = max(1, min(len(pcs), int((w - 2 * _S_PAD + _S_GAP) // (_S_MIN_COL + _S_GAP))))
+    pcs = pcs[:n]
+    links = n - 1
+    top = _S_PAD + 6 * links                      # sopra le caselle dei PC passano i collegamenti tra PC
+    if top + _S_PC_H + _S_PAD > h:
+        links, pcs, n, top = 0, pcs[:1], 1, _S_PAD
+    colw = (w - 2 * _S_PAD - _S_GAP * (n - 1)) / n
+    col = {}
+    for j, pc in enumerate(pcs):
+        x0 = _S_PAD + j * (colw + _S_GAP)
+        col[pc["id"]] = (j, x0, x0 + colw, bool(pc.get("online")))
+        if j == 0:
+            color, sub = AMBER, "questo PC"
+        else:
+            color, sub = (TEXT, "collegato") if pc.get("online") else (DIM, OFFLINE_TEXT)
+        boxes.append(("box", x0, top, x0 + colw, top + _S_PC_H, color))
+        texts.append(("text", x0 + 8, top + 13, _fit(pc.get("name") or "PC", colw - 16),
+                      TEXT if j == 0 or pc.get("online") else DIM))
+        texts.append(("text", x0 + 8, top + 29, _fit(sub, colw - 16), DIM))
+    # collegamenti tra questo PC e gli altri: su, di lato, giu' (verde acceso, rosso non raggiungibile)
+    me_x0, me_x1 = col["me"][1], col["me"][2]
+    for k, pc in enumerate(pcs[1:]):
+        j, x0, x1, on = col[pc["id"]]
+        color = OK if on else ERR
+        y = _S_PAD + 6 * k
+        sx = min(me_x1 - 4, me_x0 + colw / 2 + 6 * k)
+        ex = x0 + colw / 2
+        lines += [("line", sx, top, sx, y, color), ("line", sx, y, ex, y, color), ("line", ex, y, ex, top, color)]
+    # dispositivi sotto il loro PC
+    pc_bot = top + _S_PC_H
+    y0 = pc_bot + 14
+    room = int((h - _S_PAD - y0 + _S_DEV_GAP) // (_S_DEV_H + _S_DEV_GAP))
+    per = {}
+    for i, d in enumerate(data.get("devices") or []):
+        if d.get("where") in col:
+            per.setdefault(d["where"], []).append(i)
+    devs = data.get("devices") or []
+    if not devs and room > 0:
+        texts.append(("text", me_x0 + 8, y0 + 10, _fit("Nessun dispositivo ancora.", w - 2 * _S_PAD - 16), DIM))
+    where_box = {}
+    for pid, idx in per.items():
+        j, cx0, cx1, on = col[pid]
+        show = idx if len(idx) <= room else idx[:max(0, room - 1)]
+        tx, bx0 = cx0 + 8, cx0 + 18
+        if bx0 + 30 > cx1:
+            continue
+        for r, i in enumerate(show):
+            d = devs[i]
+            by0 = y0 + r * (_S_DEV_H + _S_DEV_GAP)
+            by1, mid = by0 + _S_DEV_H, by0 + _S_DEV_H / 2
+            color = SCHEMA_COLOR.get(d.get("state"), DIM) if on else DIM
+            lines += [("line", tx, pc_bot, tx, mid, color), ("line", tx, mid, bx0, mid, color)]
+            boxes.append(("box", bx0, by0, cx1, by1, color))
+            boxes.append(("dot", bx0 + 6, by0 + 9, bx0 + 14, by0 + 17, color))
+            texts.append(("text", bx0 + 20, by0 + 12, _fit(d.get("name") or "Dispositivo", cx1 - bx0 - 26),
+                          TEXT if on else DIM))
+            sub = SCHEMA_STATE.get(d.get("state"), "") if on else OFFLINE_TEXT
+            texts.append(("text", bx0 + 20, by0 + 27, _fit(sub, cx1 - bx0 - 26), DIM if not on else color))
+            targets.append((bx0, by0, cx1, by1, i))
+            where_box[i] = (bx0, by0, cx1, by1, j)
+        if len(show) < len(idx):
+            by0 = y0 + len(show) * (_S_DEV_H + _S_DEV_GAP)
+            texts.append(("text", bx0 + 4, by0 + 12, _fit("+%d altri" % (len(idx) - len(show)), cx1 - bx0 - 8), DIM))
+    # "anche approvato li'": tratteggio dalla casella del dispositivo alla casella dell'altro PC
+    for i, (bx0, by0, bx1, by1, j) in where_box.items():
+        for pid in devs[i].get("also") or []:
+            if pid not in col or col[pid][0] == j:
+                continue
+            k, px0, px1, on = col[pid]
+            ex = px0 + colw / 2
+            sx = bx1 if k > j else bx0
+            lines.append(("dash", sx, by0 + _S_DEV_H / 2, ex, pc_bot, DIM))
+    return lines + boxes + texts, targets
+
+
+def schema_layout(data, w, h):
+    """Forme dello Schema per un Canvas w x h (vedi _schema_geom). Non tocca Tk."""
+    return _schema_geom(data, w, h)[0]
+
+
+def schema_targets(data, w, h):
+    return _schema_geom(data, w, h)[1]
+
+
+def schema_hit(targets, x, y):
+    """Indice del dispositivo sotto il punto (x, y), o None."""
+    for x0, y0, x1, y1, i in targets:
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            return i
+    return None
+
+
 def undo_text(info, now):
     """Riga accanto a "Annulla ultima modifica": cosa verrebbe annullato e quando era stato fatto."""
     if not info:
@@ -171,13 +286,24 @@ class Window:
 
         right = tk.Frame(body, bg=PANEL, padx=14, pady=12)
         right.pack(side="left", fill="both", expand=True, padx=(12, 0))
-        tk.Label(right, text="DISPOSITIVI", fg=AMBER, bg=PANEL, font=(MONO, 10, "bold")).pack(anchor="w")
+        dh = tk.Frame(right, bg=PANEL)
+        dh.pack(fill="x")
+        tk.Label(dh, text="DISPOSITIVI", fg=AMBER, bg=PANEL, font=(MONO, 10, "bold")).pack(side="left")
+        # Elenco | Schema: la scelta resta solo finche' TabDeck e' aperto
+        self.mode, self.ssig, self._sdata, self._stargets = "list", None, None, []
+        self.mode_btn = {"schema": self._btn(dh, "Schema", lambda: self.set_mode("schema"), fg=DIM),
+                         "list": self._btn(dh, "Elenco", lambda: self.set_mode("list"), fg=AMBER)}
+        self.mode_btn["schema"].pack(side="right")
+        self.mode_btn["list"].pack(side="right", padx=(0, 4))
         self.banner = tk.Frame(right, bg=PANEL)
         self.banner.pack(fill="x")
         self.adb = tk.Label(right, text="", fg=DIM, bg=PANEL, font=(FONT, 9), anchor="w")
         self.adb.pack(fill="x", pady=(2, 6))
         self.list = tk.Frame(right, bg=PANEL)
         self.list.pack(fill="both", expand=True)
+        self.schema = tk.Canvas(right, bg=PANEL, highlightthickness=0)
+        self.schema.bind("<Configure>", lambda e: self.refresh_schema(force=True))
+        self.schema.bind("<Button-1>", self._schema_click)
 
         # annulla: torna alla configurazione di prima (pulsanti, scorciatoie, impostazioni), un passo per volta
         und = tk.Frame(r, bg=PANEL, padx=14, pady=8)
@@ -275,6 +401,8 @@ class Window:
         if sig != self.sig:
             self.sig = sig
             self.draw_list(rows, locked, now)
+        if self.mode == "schema":
+            self.refresh_schema()
         self.refresh_peers(now)
 
     # --- disegno ---
@@ -383,6 +511,75 @@ class Window:
         h = self.pbox.winfo_reqheight()
         self.pcan.configure(height=min(h, PCS_MAX_H), scrollregion=(0, 0, 232, h))
         self.pcan.yview_moveto(0)
+
+    def set_mode(self, mode):
+        if mode == self.mode:
+            return
+        self.mode = mode
+        for m, b in self.mode_btn.items():
+            b.configure(fg=AMBER if m == mode else DIM)
+        if mode == "schema":
+            self.list.pack_forget()
+            self.schema.pack(fill="both", expand=True)
+            self.refresh_schema(force=True)
+        else:
+            self.schema.pack_forget()
+            self.list.pack(fill="both", expand=True)
+
+    def refresh_schema(self, force=False):
+        """Ridisegna lo Schema solo se i dati o la misura del Canvas sono cambiati."""
+        if self.mode != "schema":
+            return
+        data = self.app.schema_data()
+        c = self.schema
+        w, h = c.winfo_width(), c.winfo_height()
+        sig = (repr(data), w, h)
+        if sig == self.ssig and not force:
+            return
+        self.ssig, self._sdata = sig, data
+        self._stargets = schema_targets(data, w, h) if w > 1 and h > 1 else []
+        self.draw_schema(schema_layout(data, w, h) if w > 1 and h > 1 else [])
+
+    def draw_schema(self, shapes):
+        c = self.schema
+        c.delete("all")
+        for sh in shapes:      # testi solo come testo semplice del Canvas (i nomi arrivano anche dagli altri PC)
+            k = sh[0]
+            if k == "line":
+                c.create_line(*sh[1:5], fill=sh[5], width=2)
+            elif k == "dash":
+                c.create_line(*sh[1:5], fill=sh[5], width=1, dash=(4, 3))
+            elif k == "box":
+                c.create_rectangle(*sh[1:5], outline=sh[5], fill=PANEL2, width=2)
+            elif k == "dot":
+                c.create_oval(*sh[1:5], fill=sh[5], width=0)
+            elif k == "text":
+                c.create_text(sh[1], sh[2], text=sh[3], fill=sh[4], anchor="w", font=(FONT, 9))
+
+    def _schema_click(self, e):
+        i = schema_hit(self._stargets, e.x, e.y)
+        if i is None or not self._sdata:
+            return
+        d = self._sdata["devices"][i]
+        if not d.get("mine") or not d.get("id"):
+            messagebox.showinfo("TabDeck", "Gestiscilo da quel PC", parent=self.root)
+            return
+        dev_id, name, store = d["id"], d["name"], self.app.devices
+        m = tk.Menu(self.root, tearoff=0, bg=PANEL2, fg=TEXT, activebackground=LINE, activeforeground=TEXT)
+        if d["state"] == "pending":
+            m.add_command(label="Approva", command=lambda: self._schema_act(store.approve, dev_id))
+            m.add_command(label="Rifiuta", command=lambda: self._schema_act(store.refuse, dev_id))
+        else:
+            m.add_command(label="Rinomina", command=lambda: self._schema_act(self.rename, dev_id, name))
+            m.add_command(label="Rimuovi", command=lambda: self._schema_act(self.remove, dev_id, name))
+        try:
+            m.tk_popup(e.x_root, e.y_root)
+        finally:
+            m.grab_release()
+
+    def _schema_act(self, fn, *args):
+        fn(*args)
+        self.refresh_schema(force=True)
 
     def draw_list(self, rows, locked, now):
         for w in self.banner.winfo_children() + self.list.winfo_children():

@@ -119,5 +119,122 @@ class PeerRowsViewTest(unittest.TestCase):
         self.assertEqual(gui.peer_rows_view([], None, 1000), [])
 
 
+
+A_ID, B_ID = "a" * 32, "b" * 32
+
+
+def _sdata():
+    return {"me": {"name": "Desktop"},
+            "pcs": [{"id": A_ID, "name": "Laptop", "online": True}, {"id": B_ID, "name": "Muletto", "online": False}],
+            "devices": [{"name": "Telefono", "where": "me", "also": [A_ID], "state": "active", "mine": True,
+                         "id": "1" * 32},
+                        {"name": "Tablet", "where": A_ID, "also": [], "state": "idle", "mine": False},
+                        {"name": "Nuovo", "where": "me", "also": [], "state": "pending", "mine": True, "id": "2" * 32},
+                        {"name": "Vecchio", "where": B_ID, "also": [], "state": "active", "mine": False}]}
+
+
+def _box_of(shapes, text):
+    """Il rettangolo che contiene il testo `text`."""
+    t = [s for s in shapes if s[0] == "text" and s[3] == text]
+    assert len(t) == 1, (text, t)
+    x, y = t[0][1], t[0][2]
+    boxes = [s for s in shapes if s[0] == "box" and s[1] <= x <= s[3] and s[2] <= y <= s[4]]
+    assert len(boxes) == 1, boxes
+    return boxes[0]
+
+
+def _touch(seg, box):
+    """Un estremo del segmento sta sul bordo del rettangolo."""
+    _, x0, y0, x1, y1, _c = seg
+    for x, y in ((x0, y0), (x1, y1)):
+        if box[1] - 0.5 <= x <= box[3] + 0.5 and box[2] - 0.5 <= y <= box[4] + 0.5 and (
+                abs(x - box[1]) < 0.6 or abs(x - box[3]) < 0.6 or abs(y - box[2]) < 0.6 or abs(y - box[4]) < 0.6):
+            return True
+    return False
+
+
+class SchemaLayoutTest(unittest.TestCase):
+    W, H = 600, 400
+
+    def setUp(self):
+        self.s = gui.schema_layout(_sdata(), self.W, self.H)
+
+    def test_one_box_per_pc_and_device(self):
+        boxes = [s for s in self.s if s[0] == "box"]
+        self.assertEqual(len(boxes), 3 + 4)
+        for name in ("Desktop", "Laptop", "Muletto"):
+            _box_of(self.s, name)
+
+    def test_device_under_where_with_solid_line(self):
+        pc, dev = _box_of(self.s, "Laptop"), _box_of(self.s, "Tablet")
+        self.assertTrue(pc[1] <= (dev[1] + dev[3]) / 2 <= pc[3])      # nella colonna di quel PC
+        self.assertGreater(dev[2], pc[4])                              # sotto
+        lines = [s for s in self.s if s[0] == "line" and _touch(s, dev)]
+        self.assertTrue(lines)
+        self.assertEqual(lines[0][5], gui.DIM)                         # inattivo
+        me, tel = _box_of(self.s, "Desktop"), _box_of(self.s, "Telefono")
+        self.assertTrue(me[1] <= (tel[1] + tel[3]) / 2 <= me[3])
+        self.assertEqual([s for s in self.s if s[0] == "line" and _touch(s, tel)][0][5], gui.OK)
+        self.assertEqual(_box_of(self.s, "Nuovo")[5], gui.WARN)
+
+    def test_also_is_dashed_line_to_other_pc(self):
+        tel, lap = _box_of(self.s, "Telefono"), _box_of(self.s, "Laptop")
+        dashes = [s for s in self.s if s[0] == "dash"]
+        self.assertEqual(len(dashes), 1)
+        self.assertTrue(_touch(dashes[0], tel) and _touch(dashes[0], lap))
+
+    def test_pc_lines_colors(self):
+        me, lap, mul = _box_of(self.s, "Desktop"), _box_of(self.s, "Laptop"), _box_of(self.s, "Muletto")
+        segs = [s for s in self.s if s[0] == "line"]
+        self.assertTrue(any(s[5] == gui.OK and _touch(s, lap) and s[2] <= lap[2] and s[4] <= lap[2] for s in segs))
+        self.assertTrue(any(s[5] == gui.ERR and _touch(s, mul) for s in segs))
+        self.assertTrue(any(s[5] == gui.ERR and _touch(s, me) for s in segs))
+        self.assertFalse(any(s[5] == gui.ERR and _touch(s, lap) for s in segs))
+
+    def test_offline_peer_devices_dim_and_unreachable(self):
+        mul, old = _box_of(self.s, "Muletto"), _box_of(self.s, "Vecchio")
+        self.assertEqual(old[5], gui.DIM)                               # attivo, ma il PC non risponde
+        texts = [s for s in self.s if s[0] == "text" and s[3] == "non raggiungibile"]
+        self.assertTrue(any(old[1] <= t[1] <= old[3] and old[2] <= t[2] <= old[4] for t in texts))
+        self.assertTrue(any(mul[1] <= t[1] <= mul[3] and mul[2] <= t[2] <= mul[4] for t in texts))
+        for t in texts:
+            self.assertEqual(t[4], gui.DIM)
+
+    def _inside(self, shapes, w, h):
+        for s in shapes:
+            if s[0] == "text":
+                pts = [(s[1], s[2])]
+            else:
+                pts = [(s[1], s[2]), (s[3], s[4])]
+            for x, y in pts:
+                self.assertTrue(0 <= x <= w and 0 <= y <= h, (s, w, h))
+
+    def test_nothing_outside(self):
+        self._inside(self.s, self.W, self.H)
+        many = _sdata()
+        many["devices"] += [{"name": "D%d" % i, "where": "me", "also": [B_ID], "state": "idle", "mine": True,
+                             "id": "%032x" % i} for i in range(30)]
+        many["pcs"] += [{"id": "%032x" % (100 + i), "name": "x" * 40, "online": True} for i in range(8)]
+        for w, h in ((600, 400), (320, 200), (120, 90), (30, 20), (1, 1)):
+            self._inside(gui.schema_layout(many, w, h), w, h)
+        self.assertTrue(any(s[0] == "text" and s[3].startswith("+") for s in gui.schema_layout(many, 600, 400)))
+
+    def test_no_devices_message_and_names_truncated(self):
+        d = {"me": {"name": "M" * 80}, "pcs": [], "devices": []}
+        s = gui.schema_layout(d, 600, 400)
+        self.assertTrue(any(x[0] == "text" and x[3] == "Nessun dispositivo ancora." for x in s))
+        self.assertTrue(all(len(x[3]) <= 40 for x in s if x[0] == "text"))
+
+    def test_hit_targets_only_for_device_boxes(self):
+        tel = _box_of(self.s, "Telefono")
+        data = _sdata()
+        hits = gui.schema_targets(data, self.W, self.H)
+        i = gui.schema_hit(hits, (tel[1] + tel[3]) / 2, (tel[2] + tel[4]) / 2)
+        self.assertEqual(data["devices"][i]["name"], "Telefono")
+        lap = _box_of(self.s, "Laptop")
+        self.assertIsNone(gui.schema_hit(hits, (lap[1] + lap[3]) / 2, (lap[2] + lap[4]) / 2))
+        self.assertIsNone(gui.schema_hit(hits, 0, 0))
+
+
 if __name__ == "__main__":
     unittest.main()

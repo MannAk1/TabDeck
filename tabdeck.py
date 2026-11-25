@@ -4889,6 +4889,102 @@ def peer_ref(key, peer_id, dev_id):
     return peers.dev_tag(key, dev_id)
 
 
+# --- Schema dei collegamenti (finestra sul PC): stato dei dispositivi degli altri PC ---
+SCHEMA_POLL_S = 5          # con la finestra aperta su Schema si chiede /peer/status ogni 5 s
+SCHEMA_STALE_S = 15        # risposta piu' vecchia di 15 s (o ultimo giro fallito): PC non raggiungibile
+SCHEMA_WANT_S = 10         # Schema guardato negli ultimi 10 s (schema_data chiamata dalla finestra)
+SCHEMA_DEV_MAX = 100       # dispositivi di un altro PC presi in considerazione al massimo
+SCHEMA_CACHE = {}          # id del PC -> (istante, stato pulito | None)
+SCHEMA_LAST = {}           # id del PC -> ultimo stato buono (i suoi dispositivi restano visibili se non risponde)
+_SCHEMA = {"want": 0.0, "started": False}
+_SCHEMA_LOCK = threading.Lock()
+
+
+def match_devices(mine, theirs, key, peer_id):
+    """Stesso dispositivo qui e su peer_id -> {nostro ID: ref di li'}. theirs: righe di /peer/status di peer_id.
+    E' lui se il ref di li' e' dev_tag(chiave, nostro ID) (arrivato da qui), o il ref che abbiamo salvato
+    arrivando da li' (via = peer_id), o il suo alias per peer_id (tornato a casa da li')."""
+    refs = {x.get("ref") for x in theirs if isinstance(x, dict) and peers.valid_id(x.get("ref"))}
+    out, used = {}, set()
+    for d in mine:
+        cands = [peers.dev_tag(key, d["id"])]
+        if d.get("via") == peer_id and peers.valid_id(d.get("ref")):
+            cands.append(d["ref"])
+        a = (d.get("aliases") or {}).get(peer_id)
+        if peers.valid_id(a):
+            cands.append(a)
+        for c in cands:
+            if c in refs and c not in used:
+                out[d["id"]] = c
+                used.add(c)
+                break
+    return out
+
+
+def _schema_status(r):
+    """Risposta di /peer/status -> {"name", "devices": [{"ref","name","active","last","pending"}]} pulita, o None."""
+    if not isinstance(r, dict) or r.get("unlinked") or not isinstance(r.get("devices"), list):
+        return None
+    out = []
+    for x in r["devices"][:SCHEMA_DEV_MAX]:
+        if not isinstance(x, dict) or not peers.valid_id(x.get("ref")):
+            continue
+        last = x.get("last")
+        ok = isinstance(last, (int, float)) and not isinstance(last, bool) and 0 <= last < 1e11
+        out.append({"ref": x["ref"], "name": peers.safe_name(x.get("name")) or "Dispositivo",
+                    "active": x.get("active") is True, "last": float(last) if ok else 0.0,
+                    "pending": x.get("pending") is True})
+    return {"name": peers.safe_name(r.get("name")), "devices": out}
+
+
+def schema_poll():
+    """Un giro: /peer/status firmato a ogni PC collegato, in parallelo (thread dello Schema, mai quello di Tk)."""
+    store = PEERS
+    if store is None:
+        return
+    linked = [p for p in (store.get(x["id"]) for x in store.peers()) if p]
+
+    def one(p):
+        st = _schema_status(PEER_HTTP(p["ip"], p["port"], "GET", "/peer/status", None, p["key"], p["id"]))
+        with _SCHEMA_LOCK:
+            SCHEMA_CACHE[p["id"]] = (time.time(), st)
+            if st is not None:
+                SCHEMA_LAST[p["id"]] = st
+    if linked:
+        with ThreadPoolExecutor(max_workers=len(linked)) as ex:
+            list(ex.map(one, linked))
+    ids = {p["id"] for p in linked}
+    with _SCHEMA_LOCK:                 # PC scollegati: via dalla cache
+        for d in (SCHEMA_CACHE, SCHEMA_LAST):
+            for i in [i for i in d if i not in ids]:
+                d.pop(i, None)
+
+
+def _schema_step():
+    """Chiede lo stato agli altri PC solo con la finestra visibile e lo Schema guardato di recente."""
+    if not _WINDOW_HIDDEN() and time.time() - _SCHEMA["want"] <= SCHEMA_WANT_S:
+        schema_poll()
+
+
+def _schema_loop():
+    while not _STOP.is_set():
+        t = time.monotonic()
+        try:
+            _schema_step()
+        except Exception as e:
+            print("[%s] schema: %s" % (time.strftime("%H:%M:%S"), type(e).__name__))
+        _STOP.wait(max(0.5, SCHEMA_POLL_S - (time.monotonic() - t)))
+
+
+def _schema_start():
+    """Il thread dello Schema parte la prima volta che la finestra lo chiede."""
+    with _SCHEMA_LOCK:
+        if _SCHEMA["started"]:
+            return
+        _SCHEMA["started"] = True
+    threading.Thread(target=_schema_loop, name="schema", daemon=True).start()
+
+
 def peer_ticket(peer_id, dev_id, ip, ua, tab, local):
     """Chiede a peer_id un biglietto di passaggio per un nostro dispositivo approvato. -> {"url"}, {"unlinked"},
     o None (PC non collegato o non raggiungibile). Il corpo ha solo ref, name, ua, ip, tab, local."""
@@ -5449,6 +5545,54 @@ class _App:
 
     def set_trust(self, peer_id, on):
         return PEERS.set_trust(peer_id, bool(on))
+
+    def schema_data(self):
+        """Per lo Schema della finestra: {"me": {"name"}, "pcs": [{"id","name","online"}], "devices": [{"name",
+        "where": id del PC | "me", "also": [PC dove e' anche approvato], "state": active|idle|pending, "mine",
+        "id" (solo se mine)}]}. Nessuna rete qui: legge quello che il thread dello Schema ha raccolto.
+        where = il PC dove e' stato attivo per ultimo, se attivo da qualche parte; altrimenti la sua casa."""
+        now = time.time()
+        _SCHEMA["want"] = now
+        _schema_start()
+        out = {"me": {"name": (peers.safe_name(ME["name"]) if ME else "") or "PC"}, "pcs": [], "devices": []}
+        mine = []
+        if DEVICES is not None:
+            mine = [dict(p, pend=True, act=False) for p in DEVICES.pending()]
+            mine += [dict(d, pend=False, act=now - (d["last"] or 0) < PEER_ACTIVE_S)
+                     for d in sorted(DEVICES.approved(), key=lambda d: -(d["last"] or 0))]
+        info = {d["id"]: {"act": {"me": d["last"]} if d["act"] else {}, "appr": [] if d["pend"] else ["me"]}
+                for d in mine}
+        others = []
+        if PEERS is not None:
+            with _SCHEMA_LOCK:
+                cache, last = dict(SCHEMA_CACHE), dict(SCHEMA_LAST)
+            for p in PEERS.peers():
+                pid, c = p["id"], cache.get(p["id"])
+                online = bool(c and c[1] is not None and now - c[0] <= SCHEMA_STALE_S)
+                out["pcs"].append({"id": pid, "name": peers.safe_name(p["name"]) or "PC", "online": online})
+                st, full = (c[1] if online else last.get(pid)), PEERS.get(pid)
+                if not st or not full:
+                    continue
+                rev = {ref: i for i, ref in match_devices(mine, st["devices"], full["key"], pid).items()}
+                for x in st["devices"]:
+                    i = rev.get(x["ref"])
+                    if i is not None:          # lo stesso di uno dei nostri: niente doppione
+                        if not x["pending"]:
+                            info[i]["appr"].append(pid)
+                            if online and x["active"]:
+                                info[i]["act"][pid] = x["last"]
+                        continue
+                    state = "pending" if x["pending"] else ("active" if online and x["active"] else "idle")
+                    others.append({"name": x["name"], "where": pid, "also": [], "state": state, "mine": False})
+        for d in mine:
+            i = info[d["id"]]
+            where = max(i["act"], key=lambda k: i["act"][k]) if i["act"] else "me"
+            state = "pending" if d["pend"] else ("active" if i["act"] else "idle")
+            out["devices"].append({"name": peers.safe_name(d["name"]) or "Dispositivo", "where": where,
+                                   "also": [x for x in i["appr"] if x != where], "state": state, "mine": True,
+                                   "id": d["id"]})
+        out["devices"] += others
+        return out
 
     def make_tray(self, on_open, on_restart, on_quit, on_tablet=None):
         global _TRAY
