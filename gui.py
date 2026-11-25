@@ -3,6 +3,8 @@
 Non importa tabdeck.py: riceve un oggetto `app` con quello che serve (vedi run()). Gira sul thread principale;
 gli altri thread (icona, server) non toccano mai Tk: mettono funzioni in una coda che la finestra svuota.
 """
+import collections
+import math
 import queue
 import threading
 import time
@@ -27,6 +29,60 @@ def device_rows(store, now):
     appr = sorted(store.approved(), key=lambda d: -(d["last"] or 0))
     rows += [dict(d, kind="approved", active=now - (d["last"] or 0) < ACTIVE_S) for d in appr]
     return rows
+
+
+PCS_NAME_MAX = 40       # i nomi dei PC arrivano dalla rete: mai piu' di 40 caratteri a schermo
+PCS_MAX_H = 170         # altezza massima della lista "Altri PC" (poi scorre)
+TRUST_TEXT = "Accetta i dispositivi approvati da questo PC"
+UNLINKED_NOTE = "L'altro PC non riconosce piu' questo collegamento: scollega e ricollega"
+PAIR_HINT = ("Approva solo se sull'altro PC c'e' lo stesso codice. "
+             "Se l'altro PC non mostra nessun codice, premi Rifiuta.")
+
+# kind: "peer" | "pair" | "locked"; buttons: [(etichetta, azione, id del PC)]; dot: "on" | "off" | None;
+# trust: None (non collegato) | bool; code: "123 456" | None; countdown: "scade tra N s" | ""
+PeerView = collections.namedtuple(
+    "PeerView", "text buttons kind name peer dot trust trust_text note code title countdown")
+
+
+def _pv(text, buttons=(), kind="peer", name="", peer="", dot=None, trust=None, note="", code=None, countdown="",
+        title=""):
+    return PeerView(text, list(buttons), kind, name, peer, dot, trust, TRUST_TEXT if trust is not None else "", note,
+                    code, title, countdown)
+
+
+def peer_rows_view(rows, pair_state, now):
+    """Cosa mostrare in "Altri PC": prima il blocco speciale (collegamento in corso o sospeso), poi un elemento per
+    PC. rows: da _App.peer_rows(); pair_state: None | {"locked": t} | stato del tentativo. Non tocca Tk."""
+    out, target = [], None
+    st = pair_state or {}
+    if st.get("locked"):
+        out.append(_pv("Collegamenti sospesi per troppi tentativi", [("Riprendi", "resume", "")], kind="locked"))
+    elif st.get("target"):
+        target = st["target"]
+        name = (next((r["name"] for r in rows if r["id"] == target), "") or "altro PC")[:PCS_NAME_MAX]
+        left = "scade tra %d s" % max(0, math.ceil(st["until"] - now))
+        title = "Collegamento con %s" % name
+        if not st.get("sas"):
+            out.append(_pv("In attesa dell'altro PC... premi Collega anche li'", [("Annulla", "refuse", target)],
+                           kind="pair", name=name, peer=target, countdown=left, title=title))
+        else:
+            code = "%s %s" % (st["sas"][:3], st["sas"][3:])
+            if st.get("mine_ok"):
+                out.append(_pv("In attesa dell'approvazione sull'altro PC...", [("Annulla", "refuse", target)],
+                               kind="pair", name=name, peer=target, code=code, countdown=left, title=title))
+            else:
+                out.append(_pv(PAIR_HINT, [("Approva", "approve", target), ("Rifiuta", "refuse", target)],
+                               kind="pair", name=name, peer=target, code=code, countdown=left, title=title))
+    for r in rows:
+        name = r["name"][:PCS_NAME_MAX]
+        if r["linked"]:
+            out.append(_pv(name, [("Scollega", "unlink", r["id"])], name=name, peer=r["id"],
+                           dot="on" if r["online"] else "off", trust=bool(r["trust"]),
+                           note=UNLINKED_NOTE if r.get("maybe_unlinked") else ""))
+        else:
+            btn = [] if (target == r["id"] or st.get("locked")) else [("Collega", "link", r["id"])]
+            out.append(_pv(name, btn, name=name, peer=r["id"], dot="on" if r["online"] else "off"))
+    return out
 
 
 def undo_text(info, now):
@@ -59,8 +115,8 @@ class Window:
         self.root = r = tk.Tk()
         r.title("TabDeck")
         r.configure(bg=BG)
-        r.geometry("760x600")
-        r.minsize(680, 540)
+        r.geometry("1040x600")
+        r.minsize(960, 540)
         try:
             r.iconbitmap(app.icon_path)
         except tk.TclError:
@@ -111,6 +167,7 @@ class Window:
         self.openpc = self._btn(left, "Apri TabDeck sul PC", self.open_page, fg=AMBER, big=True)
         self.openpc.pack(fill="x", pady=(8, 0))
         self._btn(left, "Apri sul tablet", self.open_tablet, big=True).pack(fill="x", pady=(6, 0))
+        self._build_peers(body)
 
         right = tk.Frame(body, bg=PANEL, padx=14, pady=12)
         right.pack(side="left", fill="both", expand=True, padx=(12, 0))
@@ -140,6 +197,30 @@ class Window:
         self._btn(foot, "Esci", self.quit, fg=ERR).pack(side="right")
         self._btn(foot, "Riavvia", self.restart).pack(side="right", padx=6)
         self._btn(foot, "Registro", self.show_log).pack(side="right")
+
+    def _build_peers(self, body):
+        """Colonna "ALTRI PC", accanto al QR: questo PC + Rinomina, il collegamento in corso (codice grande), poi
+        l'elenco (scorre se lungo). Sotto il QR non c'e' posto: la finestra deve stare in uno schermo alto 768."""
+        self.psig, self.pcd, self._pvars = None, None, []
+        left = tk.Frame(body, bg=PANEL, padx=14, pady=12)
+        left.pack(side="left", fill="y", padx=(12, 0))
+        head = tk.Frame(left, bg=PANEL)
+        head.pack(fill="x")
+        tk.Label(head, text="ALTRI PC", fg=AMBER, bg=PANEL, font=(MONO, 10, "bold")).pack(side="left")
+        self._btn(head, "Rinomina", self.rename_me).pack(side="right")
+        self.me_lbl = tk.Label(left, text="", fg=DIM, bg=PANEL, font=(FONT, 9), anchor="w")
+        self.me_lbl.pack(fill="x", pady=(2, 4))
+        self.ppair = tk.Frame(left, bg=PANEL)
+        self.ppair.pack(fill="x")
+        self.pcan = tk.Canvas(left, bg=PANEL, highlightthickness=0, height=1, width=232)
+        self.pcan.pack(fill="x")
+        self.pbox = tk.Frame(self.pcan, bg=PANEL)
+        self.pcan.create_window(0, 0, window=self.pbox, anchor="nw", width=232)
+        self.pcan.bind("<MouseWheel>", self._pwheel)
+        self.pbox.bind("<MouseWheel>", self._pwheel)
+
+    def _pwheel(self, e):
+        self.pcan.yview_scroll(-1 if e.delta > 0 else 1, "units")
 
     # --- ciclo ---
     def _tick_fast(self):
@@ -194,6 +275,7 @@ class Window:
         if sig != self.sig:
             self.sig = sig
             self.draw_list(rows, locked, now)
+        self.refresh_peers(now)
 
     # --- disegno ---
     def draw_qr(self, url):
@@ -210,6 +292,97 @@ class Window:
                 if on:
                     c.create_rectangle(off + x * cell, off + y * cell, off + (x + 1) * cell, off + (y + 1) * cell,
                                        fill="#000000", width=0)
+
+    def refresh_peers(self, now):
+        me = self.app.me()
+        view = peer_rows_view(self.app.peer_rows(), self.app.pair_state(), now)
+        sig = (me["name"][:PCS_NAME_MAX], tuple(v[:-1] for v in view))     # il conto alla rovescia (ultimo campo) non conta
+        if sig != self.psig:
+            self.psig = sig
+            self.me_lbl.configure(text="Questo PC: %s" % me["name"][:PCS_NAME_MAX])
+            self.draw_peers(view)
+        if self.pcd is not None and view and view[0].countdown:
+            self.pcd.configure(text=view[0].countdown)
+
+    def _peer_act(self, action, peer, name):
+        app = self.app
+        if action == "link":
+            app.link(peer)
+        elif action == "approve":
+            app.pair_approve()
+        elif action == "refuse":
+            app.pair_refuse()
+        elif action == "resume":
+            app.pair_resume()
+        elif action == "unlink":
+            if not messagebox.askyesno("TabDeck", "Scollegare %s? I dispositivi arrivati da quel PC restano finche' "
+                                       "non li togli." % name, parent=self.root):
+                return
+            app.unlink(peer)
+        self.refresh_peers(time.time())
+
+    def _peer_btns(self, parent, v, side="right"):
+        for label, action, peer in v.buttons:
+            fg = {"approve": OK, "refuse": ERR, "unlink": ERR}.get(action, TEXT)
+            self._btn(parent, label, lambda a=action, p=peer, n=v.name: self._peer_act(a, p, n), fg=fg).pack(
+                side=side, padx=(6, 0))
+
+    def draw_peers(self, view):
+        for w in self.ppair.winfo_children() + self.pbox.winfo_children():
+            w.destroy()
+        self.pcd = None
+        self._pvars = []
+        for v in view:
+            if v.kind == "peer":
+                continue
+            bg = "#3a1512" if v.kind == "locked" else "#2e2a10"
+            f = tk.Frame(self.ppair, bg=bg, padx=8, pady=6)
+            f.pack(fill="x", pady=(0, 4))
+            if v.title:
+                tk.Label(f, text=v.title, fg=TEXT, bg=bg, font=(FONT, 9, "bold"), anchor="w").pack(fill="x")
+            if v.code:
+                tk.Label(f, text=v.code, fg=AMBER, bg=bg, font=(MONO, 26, "bold")).pack(pady=(2, 2))
+            tk.Label(f, text=v.text, fg=ERR if v.kind == "locked" else WARN, bg=bg, font=(FONT, 9),
+                     wraplength=214, justify="left", anchor="w").pack(fill="x")
+            if v.countdown:
+                self.pcd = tk.Label(f, text=v.countdown, fg=DIM, bg=bg, font=(FONT, 8), anchor="w")
+                self.pcd.pack(fill="x")
+            bf = tk.Frame(f, bg=bg)
+            bf.pack(fill="x", pady=(4, 0))
+            self._peer_btns(bf, v, side="left")
+        n = 0
+        for v in view:
+            if v.kind != "peer":
+                continue
+            n += 1
+            f = tk.Frame(self.pbox, bg=PANEL2, padx=8, pady=5)
+            f.pack(fill="x", pady=2)
+            top = tk.Frame(f, bg=PANEL2)
+            top.pack(fill="x")
+            dot = tk.Canvas(top, width=10, height=10, bg=PANEL2, highlightthickness=0)
+            dot.create_oval(1, 1, 9, 9, fill=OK if v.dot == "on" else LINE, width=0)
+            dot.pack(side="left", padx=(0, 6))
+            self._peer_btns(top, v)
+            tk.Label(top, text=v.text, fg=TEXT, bg=PANEL2, font=(FONT, 9, "bold"), anchor="w").pack(
+                side="left", fill="x", expand=True)
+            if v.trust is not None:
+                var = tk.BooleanVar(value=v.trust)
+                self._pvars.append(var)
+                tk.Checkbutton(f, text=v.trust_text, variable=var,
+                               command=lambda i=v.peer, x=var: self.app.set_trust(i, x.get()),
+                               fg=TEXT, bg=PANEL2, selectcolor=PANEL, activebackground=PANEL2,
+                               activeforeground=TEXT, font=(FONT, 8), wraplength=190, justify="left",
+                               anchor="w").pack(fill="x")
+            if v.note:
+                tk.Label(f, text=v.note, fg=WARN, bg=PANEL2, font=(FONT, 8), wraplength=214, justify="left",
+                         anchor="w").pack(fill="x")
+        if not n:
+            tk.Label(self.pbox, text="Nessun altro PC trovato in rete.", fg=DIM, bg=PANEL, font=(FONT, 9),
+                     anchor="w").pack(fill="x")
+        self.pbox.update_idletasks()
+        h = self.pbox.winfo_reqheight()
+        self.pcan.configure(height=min(h, PCS_MAX_H), scrollregion=(0, 0, 232, h))
+        self.pcan.yview_moveto(0)
 
     def draw_list(self, rows, locked, now):
         for w in self.banner.winfo_children() + self.list.winfo_children():
@@ -311,6 +484,13 @@ class Window:
             if msg:
                 self.q.put(lambda: messagebox.showinfo("TabDeck", msg, parent=self.root))
         threading.Thread(target=run, name="apri-tablet", daemon=True).start()
+
+    def rename_me(self):
+        n = simpledialog.askstring("Rinomina", "Nome di questo PC:", initialvalue=self.app.me()["name"],
+                                   parent=self.root)
+        if n:
+            self.app.rename_me(n)
+            self.refresh_peers(time.time())
 
     def toggle_require(self):
         self.app.devices.set_require(self.req.get())

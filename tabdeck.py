@@ -3751,6 +3751,12 @@ def js_json(obj):
 PEER_ON_S = 60     # un PC collegato e' "acceso" se la ricerca in rete l'ha visto negli ultimi 60 s
 
 
+def peers_online(store):
+    """ID dei PC visti in rete negli ultimi PEER_ON_S secondi (e non segnalati come scollegati dall'altra parte)."""
+    t = store.now()
+    return {d["id"] for d in store.discovered() if t - d["last"] <= PEER_ON_S} - PEER_UNLINKED
+
+
 def pcs_list():
     """PC per la pagina: questo per primo ("me"), poi quelli collegati con on = visto di recente e non scollegato
     dall'altra parte. Niente indirizzi ne' chiavi."""
@@ -3759,11 +3765,9 @@ def pcs_list():
         return []
     out = [{"id": me["id"], "name": peers.safe_name(me["name"]) or "PC", "me": True, "on": True}]
     if store is not None:
-        t = store.now()
-        seen = {d["id"] for d in store.discovered() if t - d["last"] <= PEER_ON_S}
+        on = peers_online(store)
         for p in store.peers():
-            out.append({"id": p["id"], "name": peers.safe_name(p["name"]) or "PC",
-                        "on": p["id"] in seen and p["id"] not in PEER_UNLINKED})
+            out.append({"id": p["id"], "name": peers.safe_name(p["name"]) or "PC", "on": p["id"] in on})
     return out
 
 
@@ -5387,6 +5391,64 @@ class _App:
         if not adb or not devs:
             return "nousb"
         return "ok" if all([open_on_tablet(adb, url, d) for d in devs]) else "fail"
+
+    # --- altri PC (finestra: sezione "Altri PC"); tutti veloci, la rete la fanno i thread di pair_*/peer_unlink ---
+    def me(self):
+        return {"id": ME["id"], "name": ME["name"]}
+
+    def rename_me(self, name):
+        n = peers.safe_name(name)
+        if not n:
+            return False
+        ME["name"] = n
+        if PAIR is not None:
+            PAIR.me_name = n
+        peers.save_identity(os.path.join(DATA_DIR, "pc.json"), ME)
+        return True
+
+    def peer_rows(self):
+        """Collegati + visti in rete non collegati. Il nome di un collegato e' sempre quello salvato: quello
+        scoperto in rete non e' autenticato."""
+        on = peers_online(PEERS)
+        rows = [{"id": p["id"], "name": peers.safe_name(p["name"]) or "PC", "ip": p["ip"], "linked": True,
+                 "online": p["id"] in on, "trust": p["trust"], "maybe_unlinked": p["id"] in PEER_UNLINKED}
+                for p in PEERS.peers()]
+        have = {r["id"] for r in rows}
+        t = PEERS.now()
+        rows += [{"id": d["id"], "name": d["name"], "ip": d["ip"], "linked": False,
+                  "online": t - d["last"] <= PEER_ON_S, "trust": False, "maybe_unlinked": False}
+                 for d in PEERS.discovered() if d["id"] not in have]
+        return rows
+
+    def link(self, peer_id):
+        """Clic su Collega: l'indirizzo viene dalla ricerca in rete."""
+        ip = port = None
+        for d in PEERS.discovered():
+            if d["id"] == peer_id:
+                ip, port = d["ip"], d["port"]
+        return pair_start(peer_id, ip, port)
+
+    def pair_state(self):
+        """None | {"locked": istante} | stato del tentativo (vedi peers.Pairing.state)."""
+        if PAIR is None:
+            return None
+        lk = PAIR.locked()
+        return {"locked": lk} if lk else PAIR.state()
+
+    def pair_approve(self):
+        return pair_approve()
+
+    def pair_refuse(self):
+        return pair_refuse()
+
+    def pair_resume(self):
+        PAIR.resume()
+
+    def unlink(self, peer_id):
+        return peer_unlink(peer_id)
+
+    def set_trust(self, peer_id, on):
+        return PEERS.set_trust(peer_id, bool(on))
 
     def make_tray(self, on_open, on_restart, on_quit, on_tablet=None):
         global _TRAY

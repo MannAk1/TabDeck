@@ -194,6 +194,15 @@ def load_identity(path, default_name):
     return ident
 
 
+def save_identity(path, ident):
+    """Salva {"id","name"} in data/pc.json (per Rinomina). True se scritto."""
+    try:
+        _save_json(path, {"id": ident["id"], "name": safe_name(ident["name"]) or "PC"})
+        return True
+    except OSError:
+        return False
+
+
 class PeerStore:
     """PC collegati (data/peers.json: id, nome, indirizzo, chiave in esadecimale, fiducia) e PC visti in rete.
     Un IP nuovo visto dalla ricerca resta solo "candidato": l'indirizzo salvato cambia con confirm_ip(), che si

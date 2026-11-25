@@ -42,5 +42,82 @@ class UndoTextTest(unittest.TestCase):
                          "Ultima: Tema → Notte · 2 min fa")
 
 
+def _row(i="a" * 32, name="Laptop", linked=False, online=True, trust=False, maybe_unlinked=False, ip="10.0.0.9"):
+    return {"id": i, "name": name, "ip": ip, "linked": linked, "online": online, "trust": trust,
+            "maybe_unlinked": maybe_unlinked}
+
+
+def _st(sas="123456", mine_ok=False, role="send", until=1120.0, target="a" * 32):
+    return {"target": target, "role": role, "sas": sas, "mine_ok": mine_ok, "peer_ok": False, "until": until,
+            "ip": "10.0.0.9", "port": 8765}
+
+
+def _acts(v):
+    return [b[0] for b in v.buttons]
+
+
+class PeerRowsViewTest(unittest.TestCase):
+    def test_discovered_unlinked_has_collega(self):
+        v = gui.peer_rows_view([_row()], None, 1000)
+        self.assertEqual(len(v), 1)
+        self.assertEqual(v[0].text, "Laptop")
+        self.assertEqual(_acts(v[0]), ["Collega"])
+        self.assertEqual(v[0].dot, "on")
+        self.assertIsNone(v[0].trust)
+
+    def test_linked_online_has_scollega_and_trust(self):
+        v = gui.peer_rows_view([_row(linked=True, trust=True)], None, 1000)
+        self.assertEqual(_acts(v[0]), ["Scollega"])
+        self.assertEqual(v[0].dot, "on")
+        self.assertIs(v[0].trust, True)
+        self.assertEqual(v[0].trust_text, "Accetta i dispositivi approvati da questo PC")
+
+    def test_linked_offline_dot_off_and_unlinked_note(self):
+        v = gui.peer_rows_view([_row(linked=True, online=False, maybe_unlinked=True)], None, 1000)
+        self.assertEqual(v[0].dot, "off")
+        self.assertIn("non riconosce piu' questo collegamento", v[0].note)
+
+    def test_name_truncated_to_40(self):
+        v = gui.peer_rows_view([_row(name="x" * 80)], None, 1000)
+        self.assertEqual(v[0].text, "x" * 40)
+
+    def test_pairing_shows_code_and_buttons(self):
+        v = gui.peer_rows_view([_row()], _st(), 1000)
+        p = v[0]
+        self.assertEqual(p.kind, "pair")
+        self.assertEqual(p.code, "123 456")
+        self.assertEqual(_acts(p), ["Approva", "Rifiuta"])
+        self.assertIn("Approva solo se sull'altro PC c'e' lo stesso codice", p.text)
+        self.assertIn("premi Rifiuta", p.text)
+        self.assertEqual(p.countdown, "scade tra 120 s")
+        self.assertEqual(gui.peer_rows_view([_row()], _st(), 1119.2)[0].countdown, "scade tra 1 s")
+        self.assertEqual(gui.peer_rows_view([_row()], _st(), 1500)[0].countdown, "scade tra 0 s")
+        # la riga dell'altro PC resta, senza Collega
+        self.assertEqual(_acts(v[1]), [])
+
+    def test_after_own_approval_shows_waiting(self):
+        p = gui.peer_rows_view([_row()], _st(mine_ok=True), 1000)[0]
+        self.assertEqual(p.kind, "pair")
+        self.assertEqual(p.code, "123 456")
+        self.assertIn("In attesa dell'approvazione sull'altro PC...", p.text)
+        self.assertNotIn("Approva", _acts(p))
+
+    def test_waiting_for_other_pc_before_code(self):
+        p = gui.peer_rows_view([_row()], _st(sas=None), 1000)[0]
+        self.assertIsNone(p.code)
+        self.assertIn("In attesa dell'altro PC... premi Collega anche li'", p.text)
+
+    def test_locked_shows_riprendi(self):
+        v = gui.peer_rows_view([_row()], {"locked": 2000.0}, 1000)
+        self.assertEqual(v[0].kind, "locked")
+        self.assertEqual(v[0].text, "Collegamenti sospesi per troppi tentativi")
+        self.assertEqual(_acts(v[0]), ["Riprendi"])
+        # nessun Collega mentre e' sospeso
+        self.assertEqual(_acts(v[1]), [])
+
+    def test_empty(self):
+        self.assertEqual(gui.peer_rows_view([], None, 1000), [])
+
+
 if __name__ == "__main__":
     unittest.main()
