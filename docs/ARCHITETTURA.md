@@ -76,7 +76,9 @@ Riavvia / aggiornamento). `tabdeck.bat` resta per lavorarci con la console.
 - Limiti: una richiesta per IP, codice valido 2 min, Rifiuta blocca IP e ID 10 min, 3 rifiuti in 10 min
   sospendono le richieste per 30 min ("Riprendi" nella finestra). Approvare, cambiare l'interruttore o il token:
   **solo dalla finestra sul PC**, nessuna richiesta di rete puo' farlo.
-- Su disco solo l'interruttore e gli approvati (scrittura atomica; "visto alle" al massimo ogni 60 s).
+- Su disco solo l'interruttore e gli approvati (scrittura atomica; "visto alle" al massimo ogni 60 s). Un approvato
+  arrivato da un altro PC ha anche `via` (ID di quel PC), `ref` (la sua etichetta del dispositivo) e gli `aliases`
+  (ritorni a casa): vedi §3c.
   Installazione esistente senza `devices.json` = approvazione spenta; installazione nuova = accesa.
 - "Apri TabDeck sul PC": una richiesta con token giusto, `pc=1` e indirizzo uguale a quello del server (cioe' dal
   PC stesso, `pc_admit`) entra subito come "Questo PC" (`DeviceStore.admit`). Da altri indirizzi `pc=1` non conta.
@@ -102,6 +104,7 @@ Riavvia / aggiornamento). `tabdeck.bat` resta per lavorarci con la console.
 | `sincronizzazione equipaggiamento` | legge il menu stratagemmi dallo schermo. |
 | `PAGINA WEB` | unisce `web/*` in memoria; `render_page` riempie i segnaposto `__NOME__`. |
 | `class Handler` | tutte le richieste HTTP (vedi §3 per i controlli). |
+| `ALTRI PC COLLEGATI` | rotte `/hello`, `/peer/*`, `/switch`, `/?tk=`, ricerca in rete, Schema, azioni della finestra (vedi §3c). |
 | `main`, `restart_tabdeck`, adb | avvio, riavvio dal tablet, apertura pagina via USB. |
 
 ### Helldivers 2 (sintesi)
@@ -125,16 +128,17 @@ della tastiera. Tutta la difesa serve a che **solo il tablet** abbia il token e 
 ### Controlli in atto
 | Livello | Controllo | Dove |
 |---|---|---|
-| Rete | Firewall di Windows: porta 8765 aperta **solo** per l'indirizzo del tablet (172.20.10.3). | regola "TabDeck (TCP 8765, solo tablet)" |
+| Rete | Firewall di Windows: porta 8765 aperta **solo** alla rete dell'hotspot (/28, es. 172.20.10.0/28) e **solo** per il Python di TabDeck. TabDeck controlla la regola in sola lettura (§3c). | regola "TabDeck (TCP 8765, hotspot)"; `firewall.py` |
 | Rete | Il server ascolta **solo sulla rete dell'hotspot** (`ALLOWED_NETS`); su altri Wi-Fi resta chiuso. | `main()` |
 | Accesso | Token casuale (`secrets.token_urlsafe(18)`, 24 caratteri) richiesto su **ogni** richiesta; confronto a tempo costante (`hmac.compare_digest`). | `Handler._token_ok` |
-| Accesso | Cookie `HttpOnly` + `SameSite=Strict`: altri siti aperti sul tablet non possono usarlo. | `do_GET "/"` |
+| Accesso | Cookie `HttpOnly` + `SameSite=Strict`: altri siti aperti sul tablet non possono usarlo (per questo l'arrivo da un altro PC passa dalla pagina di rimbalzo, §3c). | `do_GET "/"` |
 | Accesso | Approvazione dei nuovi dispositivi dal PC (codice di 4 cifre), con limiti contro chi avesse il link; "Nuovo link" invalida il token. | `devices.py`, `Handler._auth`, `gui.py` |
 | Comandi | Dalla rete si può attivare **solo** un id di pulsante esistente; i programmi partono come lista argv **senza shell**. | `/press`, `trigger` |
 | Comandi | App aggiunte dal tablet: solo programmi con una finestra **aperta ora** (percorso .exe esistente o AUMID dello Store validato con regex). | `open_specs`, `_spec_ok` |
 | Comandi | Scorciatoie personali: solo tasti della lista `KEY_CHOICES` + modificatori. | `key_spec_ok` |
 | Input | Corpo delle richieste limitato (1 KB, 8 KB per il testo); valori controllati (regex, liste ammesse, intervalli). | `do_POST` |
-| Pagina | Testo che viene da fuori (titoli finestre, nomi Discord, brani) inserito **sempre** con `esc()` o `textContent`; mai codice dinamico (`eval`). | `web/app.js` |
+| Pagina | Testo che viene da fuori (titoli finestre, nomi Discord, brani, nomi di PC e dispositivi) inserito **sempre** con `esc()` o `textContent`; mai codice dinamico (`eval`). | `web/app.js` |
+| Più PC | Rotte `/peer/*` senza token ma solo dalla rete dell'hotspot, abbinamento solo con Collega premuto su entrambi, messaggi e risposte firmati, ID dei dispositivi mai tra i PC (§3c). | `peers.py`, `Handler._peer` |
 | Pagina | Intestazioni: `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`; SVG serviti con CSP che blocca script. | `Handler._send`, `/icon/` |
 | File | Percorsi serviti solo da nomi validati (regex): niente `../`. | `/icon/`, `/appicon/`, `/cover/` |
 | Log | Il token viene sostituito con `***`; il testo digitato non viene mai scritto. | `log_message`, `/type` |
@@ -143,7 +147,7 @@ della tastiera. Tutta la difesa serve a che **solo il tablet** abbia il token e 
 | Discord | Scambio del token OAuth solo con `https://discord.com`; accesso revocabile (⚙ -> Discord -> Scollega). | `Discord._token_req` |
 
 ### Rischi accettati (e perché)
-- **HTTP senza cifratura sull'hotspot**: chi fosse collegato allo stesso hotspot potrebbe leggere il token.
+- **HTTP senza cifratura sull'hotspot**: chi fosse collegato allo stesso hotspot potrebbe leggere il token (e, con più PC, quello che passa tra dispositivo e PC: limiti in §3c).
   L'hotspot è il telefono dell'utente; HTTPS con certificato autofirmato su Chrome 81 / Android 4.4 sarebbe
   scomodo (avvisi) e fragile. Se in futuro altri dispositivi usassero l'hotspot: rigenerare il token
   (cancellare `data/token.txt`) e valutare HTTPS.
@@ -164,7 +168,7 @@ Passi, ognuno con "cosa / perche'" e conferma `[S/N]`: copia in una cartella sta
 (Mark-of-the-Web) -> Python >= 3.10 (lo stub dello Store conta come assente; winget, poi PATH riletto dal
 registro) -> rete di casa (`Get-NetIPConfiguration` con gateway; prefisso per ottetti interi) -> se la rete
 e' Pubblica, proposta di renderla Privata -> regola firewall `TabDeck (TCP <porta>, rete locale)`
-(RemoteAddress = la sottorete, profili Private+Domain, Program = python.exe) -> collegamento in
+(RemoteAddress = la sottorete, profili Private+Domain, Program = pythonw.exe, lo stesso del collegamento di avvio) -> collegamento in
 Esecuzione automatica -> avvio + pagina `/pair`. I comandi da amministratore passano da UNA sola
 elevazione (`-EncodedCommand`). `-DryRun` stampa le azioni senza farle. In disinstallazione `data/` si
 cancella solo scrivendo `CANCELLA`. Il file e' solo ASCII (PowerShell 5.1 legge i file senza BOM come ANSI)
@@ -217,9 +221,154 @@ pubblicati non ci siano token, segreti Discord o percorsi personali, poi tag + p
   tenendo premuto = menu finestra. La maniglia in alto (o uno scorrimento verso sinistra) la allarga a 250 px coi
   titoli. In Generale l'elenco arriva con `/state`; nelle altre sezioni la pagina chiede `/windows` ogni 1,2 s.
   `.pane` ha `margin-right` per non finirci sotto; z-index 8 (sotto `.gpop` e `#wmenu`).
-- Impostazioni e sezioni sono due quadrati gialli fissi in fondo a destra della barra, sotto la fascia.
+- Sezioni, Audio, Touchpad, **PC** (solo con almeno un PC collegato: `PCS` ha 2 o più voci) e impostazioni sono quadrati gialli fissi
+  in fondo a destra della barra, sotto la fascia. Il nome del PC attuale sta accanto alla batteria (nascosto sui telefoni).
 - Impostazioni "di questo dispositivo" (non del PC) in `localStorage` (`td_fs`: schermo intero sì/no).
 - Impostazioni > Pulsanti: la riga si riordina trascinando (o con le frecce).
+
+---
+
+## 3c. Più PC collegati (`peers.py`, `firewall.py`, sezione "ALTRI PC COLLEGATI" di `tabdeck.py`)
+
+Ogni PC fa girare il **suo** TabDeck (suo token, layout, sezioni, dispositivi). I PC si collegano a coppie con una chiave
+comune; cambiare PC = il browser naviga sull'altro PC con un biglietto monouso. Nessun comando passa da un PC all'altro
+e nessuna pagina mescola due origini.
+
+### File
+| File | Cosa |
+|---|---|
+| `peers.py` | Solo libreria standard, non importa `tabdeck` (come `devices.py`): DH + HKDF + SAS, firme, `PeerStore`, `Pairing`, `Tickets`, `safe_name`. Testato con orologio finto. |
+| `firewall.py` | Controllo (sola lettura) della regola del firewall e comando di correzione. |
+| `data/pc.json` | `{id, name}` di questo PC (id = 32 esadecimali, solo un indirizzo logico, mai usato per autenticare; nome predefinito = nome del computer). |
+| `data/peers.json` | `{"peers": {id: {name, ip, port, key (hex), trust, added}}}`: PC collegati, **con la chiave**. Come tutta `data/` non viene mai servito ne' scritto nei log; scrittura atomica. |
+| `devices.py` | `via`/`ref`/`aliases` sui dispositivi, `find_via`, `admit_via`, `pend_via`, `add_alias`. |
+| `gui.py` | Colonna "Altri PC", Elenco/Schema, banner del firewall. La logica di disegno e' in funzioni pure (`peer_rows_view`, `schema_layout`, `schema_hit`, `firewall_text`). |
+| `web/app.js` | Quadrato PC, elenco, nome in barra, `LOCAL` esportato/importato. |
+
+### Rotte
+| Rotta | Chi la chiama | Regole |
+|---|---|---|
+| `GET /hello` | ricerca in rete | Pubblica: `{app, id, name, ver, proto}`. Solo da `ALLOWED_NETS` (e 127.0.0.1). |
+| `POST /peer/hello` | lato B dell'abbinamento | Risponde solo se Collega e' aperto (2 min) verso l'ID del mittente, altrimenti 403. Non firmata (la chiave non esiste ancora). |
+| `POST /peer/confirm`, `/peer/cancel` | abbinamento | Firmate con la chiave del tentativo in corso (`Pairing.pending_key`) o, se il collegamento e' gia' salvato, con quella salvata (conferma ripetuta = ok). |
+| `GET /peer/status` | Schema, verifica dell'IP | Firmata; `{name, devices:[{ref,name,active,last,pending}]}`: mai ID, token, chiavi o indirizzi. |
+| `POST /peer/ticket` | `/switch` dell'altro PC | Firmata; vedi sotto. |
+| `POST /peer/unlink` | Scollega dell'altro PC | Firmata; toglie il collegamento qui. |
+| `POST /switch` | la pagina (token + dispositivo approvato) | `{to, tab, local}` -> chiede il biglietto all'altro PC -> `{url}` oppure `{err:"down", name}`. L'URL vale solo se comincia con `http://<ip>:<porta>/?tk=` dell'indirizzo **salvato** di quel PC. |
+| `GET /?tk=<biglietto>[&h=1&d=<id>]` | il browser, arrivando dall'altro PC | Senza token. Vedi "Arrivo". |
+
+Tutte le `/peer/*` e `/hello` valgono solo dalla rete dell'hotspot (`peer_ip_ok`), con `Host` controllato come ogni rotta,
+corpo <= 4 KB, risposta letta <= 64 KB.
+
+### Collegare due PC (abbinamento)
+- **Finestra di 2 minuti** (`PAIR_WINDOW`) aperta da **Collega** su ognuno dei due PC; un solo tentativo per volta. Fuori
+  dalla finestra le rotte di abbinamento rispondono 403.
+- **Ruoli**: A riceve `/peer/hello`, B lo manda; manda il PC con l'ID **maggiore** (confronto delle stringhe). B rimanda
+  l'hello ogni secondo (`_hello_loop`) finche' A risponde.
+- **Scambio**: Diffie-Hellman nel gruppo RFC 7919 **ffdhe3072** (g = 2), solo `secrets` e `pow`. Pubbliche da 384 byte
+  big-endian, nonce da 16 byte; ogni pubblica ricevuta e' validata (1 < x < p-1 e x^q mod p == 1). Chiave = HKDF-SHA256
+  (ikm = segreto, salt = nonceA+nonceB, info = `tabdeck-peer-v1`+idA+idB). Gli esponenti privati sono nuovi a ogni
+  tentativo e non si salvano mai.
+- **Codice (SAS)**: 6 cifre da HMAC-SHA256(chiave, `"sas"` + trascrizione); trascrizione = `tabdeck-pair-v1` + (lunghezza a 2
+  byte + valore) di idA, idB, pubA, pubB, nonceA, nonceB. Chi si mettesse in mezzo ottiene codici diversi sui due PC (1
+  su 10^6 per forzarlo per tentativo). L'utente preme **Approva su entrambi** solo se coincidono.
+- **Conferma legata al ruolo**: dopo Approva ogni PC manda `POST /peer/confirm` con HMAC(chiave, `"confirm"` + ruolo + trascrizione),
+  ruolo A o B del **mittente**: la conferma di un PC rimandata a lui stesso non vale. Il ciclo di invio riprova ogni secondo
+  fino alla scadenza. Il collegamento si salva (`PeerStore.add`, fiducia spenta) solo quando **questo PC ha approvato e l'altro ha
+  confermato**; prima non c'e' niente su disco. Un MAC sbagliato chiude il tentativo.
+- **Fallimenti**: rifiuto, annullo (anche dell'altro PC), scadenza, pubblica non valida, MAC sbagliato: 3 in 10 minuti
+  sospendono l'abbinamento per 30 minuti (**Riprendi** nella finestra).
+
+### Messaggi firmati (dopo l'abbinamento)
+- Richiesta: `X-Peer` (ID del mittente), `X-Ts` (secondi), `X-Sig` = HMAC-SHA256(chiave, metodo \n percorso \n ts \n mittente \n
+  destinatario \n corpo). Mittente e destinatario sono nella firma, quindi una richiesta rimandata al suo mittente non vale.
+- Il percorso porta `n=<nonce>` (8 byte casuali, anch'esso firmato): due richieste uguali nello stesso secondo non sembrano una
+  ripetizione e la risposta vale solo per quella richiesta.
+- Il ricevente accetta ts entro **±120 s** (`SIG_SKEW`: gli orologi si sfasano dopo la sospensione) e **mai due volte la
+  stessa firma** (cache `SigCheck` che dimentica dopo 120 s).
+- **Anche le risposte sono firmate**: metodo `"RESP"`, stesso percorso, mittente = chi risponde, destinatario = chi ha chiamato,
+  cache di ripetizione separata (`RESP_CHECK`). Chi chiama scarta una risposta senza firma valida come se l'altro PC fosse spento
+  (`peer_http` -> `None`); l'attesa e' un tempo **totale** di 3 s (`PEER_TIMEOUT`), anche se l'altro manda un byte alla volta.
+- Un PC che non ci conosce (collegamento tolto mentre eravamo spenti) risponde 403 `{"unlinked": true}` **non firmato**: serve
+  solo a mostrare "L'altro PC non riconosce piu' questo collegamento" (`PEER_UNLINKED`, in memoria); non cancella mai la
+  chiave, per non farsi azzerare un collegamento da chi risponde al posto suo. Si chiude con Scollega.
+
+### Indirizzo dell'altro PC
+La ricerca (sotto) non e' autenticata. Un PC collegato visto a un IP diverso da quello salvato diventa solo **candidato**
+(`PeerStore.seen`); l'indirizzo cambia (`confirm_ip`) solo dopo un `GET /peer/status` firmato verso quel candidato la cui risposta
+e' firmata dal PC giusto (`verify_candidate`). Chi risponde a `/hello` con l'ID di un PC collegato non puo' spostare i passaggi.
+Si chiamano solo indirizzi dentro la /28 di questo PC, scritti in forma normale (`peer_net_ok`).
+
+### Ricerca in rete (nessuna porta nuova)
+La rete dell'hotspot ha al massimo 14 host. Ogni 10 s con la finestra visibile (60 s altrimenti, `peer_tick` dal ciclo di
+`serve_loop`, in un thread a parte) `probe_subnet` fa `GET /hello` sugli altri 13 indirizzi della /28, in parallelo, con attesa di
+0,4 s (`PROBE_TIMEOUT`), sulla porta di TabDeck. Una risposta valida (`app`, `proto`, ID) va in `PeerStore.seen`. Un PC e'
+"acceso" (pallino verde, e voce attiva nell'elenco della pagina) se visto negli ultimi 60 s e non segnalato come scollegato;
+un PC non collegato sparisce dall'elenco dopo 3 minuti senza risposte. Niente broadcast UDP: nessuna regola in piu' sul firewall.
+
+### Dispositivi, fiducia e biglietti
+- **ID per PC**: l'ID di un dispositivo e' una credenziale e **non attraversa mai** il collegamento. Verso l'altro PC si manda
+  `ref = dev_tag(chiave, ID)` = HMAC-SHA256(chiave, `"dev"`+ID) troncato a 16 byte. Ogni PC tiene il **suo** ID per il
+  dispositivo: chi lo riceve lo cerca per (`via` = ID del PC mittente, `ref`) con `find_via`, altrimenti ne crea uno nuovo.
+  Per un dispositivo arrivato da B, A manda a B il `ref` che B gli aveva dato (`peer_ref`), cosi' B lo riconosce.
+- **`/switch`** (su A, con token e dispositivo gia' approvato): sceglie il PC, controlla `tab` (solo schede note) e `local` (`clean_local`),
+  poi manda a B `POST /peer/ticket` `{ref, name, ua, ip, tab, local}` (`ip` e' quello del dispositivo visto da A).
+- **`/peer/ticket`** (su B): `ip` deve stare nella /28 di B; il nome passa da `safe_name`. Se B conosce gia' il dispositivo
+  o se il collegamento ha **fiducia accesa** -> `admit_via` (approvato, `via`/`ref` salvati); altrimenti -> `pend_via`: il
+  dispositivo resta **in attesa con un codice** come uno nuovo e rimane tale **anche se l'approvazione di B e' spenta**
+  (`_via_wait` in `devices.py`): la fiducia spenta e' una scelta di sicurezza e l'interruttore generale non la scavalca. Il
+  biglietto (`Tickets.issue`: 32 esadecimali, **monouso, 30 s**, legato all'IP del dispositivo e alla sua *famiglia*
+  `ua_name(ua)` -- non allo User-Agent intero, che Safari cambia da sito a sito) e' restituito come URL `http://<IP di B>:<porta>/?tk=...`.
+- **Arrivo** (`GET /?tk=` su B). Il cookie `td` e' `SameSite=Strict`, quindi arrivando da un altro sito il browser non manda i
+  cookie. Primo passaggio (senza `h=1`): `BOUNCE_HTML`, una pagina minima senza dati e senza token che **non consuma** il
+  biglietto; legge l'ID salvato in `localStorage` e ricarica `/?tk=...&h=1&d=<id>` (ora i cookie ci sono). Secondo passaggio
+  (`_arrive`): `Tickets.consume` (IP e famiglia devono tornare, il biglietto si brucia comunque). Se il browser presenta un ID
+  gia' **approvato su B** diverso da quello del biglietto (cookie, `X-Device` o `d=`), e' un **ritorno a casa**: la voce creata dal
+  biglietto se ne va (`_merge_home`, solo se in attesa o appena creata) e `(via, ref)` diventa un **alias** dell'ID di casa;
+  la prova e' il possesso della credenziale di B piu' un biglietto valido. Poi: approvato -> pagina con cookie `td` e `tdd` (l'ID **di B**),
+  `local` e scheda iniettati; non approvato -> pagina d'attesa con il codice, **senza token** (entra solo se approvato).
+  Un biglietto non valido ricade nel controllo normale (come un token sbagliato).
+- **Nomi e opzioni da fuori** (`safe_name`: solo caratteri stampabili, 40 al massimo; `clean_local`: solo chiavi `fs, kbpos, kbtype,
+  kb, mb, fling` con valori ammessi). I dati per la pagina (`__PCS__`, `__PCNAME__`, `__LOCALIN__`) passano da `js_json` (`< > &`, U+2028/9
+  come `\uXXXX`) e sono sostituiti **per ultimi e in un solo passaggio**, cosi' un nome non viene riletto come segnaposto. Nella
+  finestra i nomi sono testo semplice (Label e Canvas). `tk=` e' mascherato nei log come `t=`.
+
+### Schema (finestra)
+- Con la finestra su **Schema**, un thread (`schema`) fa `GET /peer/status` firmato a ogni PC collegato ogni 5 s (`SCHEMA_POLL_S`), in
+  parallelo, mai nel thread di Tk. La finestra legge i risultati con `_App.schema_data()` (nessuna rete); chiamarla e' anche il
+  segnale "lo Schema e' guardato" (10 s) e sveglia subito il thread.
+- Risposta piu' vecchia di 15 s o ultimo giro fallito = PC "non raggiungibile" (rosso, i suoi dispositivi grigi). Appena si torna a
+  guardare lo Schema il PC e' "verifica..." (grigio) finche' non arriva un giro nuovo.
+- Lo stesso dispositivo qui e li' si riconosce per il `ref` (`match_devices`: il suo `dev_tag`, o `via`/`ref`, o l'alias). Sta sotto il
+  PC dove e' stato attivo per ultimo (visto da meno di 10 s), altrimenti sotto la sua casa; la linea tratteggiata va agli altri PC dove e' approvato.
+  Disegno: `gui.schema_layout` restituisce solo forme (testabile senza Tk).
+- Finestra 1040x600 con tre colonne: QR, **Altri PC**, Dispositivi. "Altri PC" (`peer_rows_view`): Collega / Approva / Rifiuta / Annulla /
+  Scollega / Rinomina, casella fiducia, codice in grande con conto alla rovescia. Le azioni di rete partono in thread (`_pair_thread`).
+
+### Firewall (controllo in sola lettura)
+- `firewall.read_rules()` lancia PowerShell con **soli** comandi `Get-*` (`Get-NetFirewallRule -DisplayName 'TabDeck*'` e i filtri), timeout 15 s;
+  una volta all'avvio e quando si preme **Ricontrolla** (`firewall_recheck`). Se non riesce a leggere non dice nulla (nessun falso allarme).
+- `firewall.check(regole, porta, python, rete)` -> `missing`, `disabled`, `wide` (indirizzi remoti fuori dalla rete: la /28 sull'hotspot,
+  `subnet_for`, /24 altrove), `noprogram`, `program_mismatch` (rispetto a `python_path`: `data/python.txt`, altrimenti l'interprete in uso,
+  con `python.exe` -> `pythonw.exe`), `duplicate`. Un banner nella finestra elenca i problemi.
+- `fix_command()` e' una riga PowerShell da **copiare** (**Copia comando**) ed eseguire a mano come amministratore: toglie tutte le regole
+  `TabDeck*` (anche la vecchia "TabDeck (TCP 8765, solo tablet)") e crea `TabDeck (TCP <porta>, hotspot)`: TCP, porta, rete, profilo
+  della regola attuale (altrimenti Public sull'hotspot, Private altrove), `-Program` = Python di TabDeck. TabDeck non esegue mai il comando.
+  Gli apici tipografici nel percorso sono raddoppiati (PowerShell li tratta come delimitatori).
+- Limiti noti: intervalli di porte non riconosciuti; la regola per `pythonw.exe` non copre un avvio con `python.exe` da console.
+
+### Limiti di sicurezza (onesti)
+- **HTTP in chiaro**: chi ha la password dell'hotspot e sa catturare il traffico legge il traffico dispositivo-PC (token compresi) e
+  i messaggi tra PC (firmati, non cifrati: contengono nomi ed etichette, nessun segreto). Il collegamento tra PC non lo peggiora:
+  chiavi e ID dei dispositivi non viaggiano tra PC, i biglietti sono monouso, di 30 s e legati a IP e famiglia (il legame all'IP non
+  e' un'autenticazione: ferma il riuso, non chi puo' falsificare l'indirizzo sulla stessa rete), le risposte sono firmate. HTTPS per tutta
+  l'app sarebbe un progetto a parte.
+- **L'abbinamento regge solo se si confrontano i codici**: un intruso che si mette in mezzo durante Collega ha 1 probabilita' su un
+  milione per tentativo di ottenere codici uguali; 3 fallimenti in 10 minuti sospendono tutto per 30 minuti.
+- **Fiducia accesa = fidarsi dell'altro PC**: un PC collegato con fiducia accesa puo' far entrare senza codice un dispositivo che
+  dichiara di essere approvato da lui (sceglie lui IP e nome). Accenderla solo per PC propri.
+- Un PC collegato puo' leggere lo stato dei dispositivi (nomi, attivita') e chiedere biglietti; non ha rotte per comandare questo PC ne'
+  vedere token, chiavi, ID o indirizzi dei dispositivi.
 
 ---
 
