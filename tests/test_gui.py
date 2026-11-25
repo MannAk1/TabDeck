@@ -217,7 +217,24 @@ class SchemaLayoutTest(unittest.TestCase):
         many["pcs"] += [{"id": "%032x" % (100 + i), "name": "x" * 40, "online": True} for i in range(8)]
         for w, h in ((600, 400), (320, 200), (120, 90), (30, 20), (1, 1)):
             self._inside(gui.schema_layout(many, w, h), w, h)
+        for h in range(40, 201, 2):
+            for w in (200, 600):
+                self._inside(gui.schema_layout(many, w, h), w, h)
         self.assertTrue(any(s[0] == "text" and s[3].startswith("+") for s in gui.schema_layout(many, 600, 400)))
+
+    def test_checking_peer_is_grey_not_red(self):
+        d = _sdata()
+        d["pcs"][1]["checking"] = True
+        s = gui.schema_layout(d, self.W, self.H)
+        mul, old = _box_of(s, "Muletto"), _box_of(s, "Vecchio")
+        self.assertEqual(mul[5], gui.DIM)
+        self.assertEqual(old[5], gui.DIM)
+        self.assertFalse(any(x[0] == "line" and x[5] == gui.ERR for x in s))
+        self.assertTrue(any(x[0] == "line" and x[5] == gui.DIM and _touch(x, mul) and x[2] <= mul[2] for x in s))
+        texts = [x for x in s if x[0] == "text" and x[3] == "verifica..."]
+        self.assertTrue(any(mul[1] <= t[1] <= mul[3] and mul[2] <= t[2] <= mul[4] for t in texts))
+        self.assertTrue(any(old[1] <= t[1] <= old[3] and old[2] <= t[2] <= old[4] for t in texts))
+        self.assertFalse(any(x[0] == "text" and x[3] == "non raggiungibile" for x in s))
 
     def test_no_devices_message_and_names_truncated(self):
         d = {"me": {"name": "M" * 80}, "pcs": [], "devices": []}

@@ -89,6 +89,7 @@ def peer_rows_view(rows, pair_state, now):
 SCHEMA_COLOR = {"active": OK, "idle": DIM, "pending": WARN}
 SCHEMA_STATE = {"active": "attivo", "idle": "inattivo", "pending": "in attesa"}
 OFFLINE_TEXT = "non raggiungibile"
+CHECKING_TEXT = "verifica..."
 _S_PAD, _S_GAP, _S_PC_H, _S_DEV_H, _S_DEV_GAP, _S_MIN_COL = 8, 10, 40, 36, 8, 90
 
 
@@ -118,11 +119,13 @@ def _schema_geom(data, w, h):
     col = {}
     for j, pc in enumerate(pcs):
         x0 = _S_PAD + j * (colw + _S_GAP)
-        col[pc["id"]] = (j, x0, x0 + colw, bool(pc.get("online")))
+        # stato del PC: "on" | "off" (non raggiungibile) | "check" (ancora nessuna risposta: grigio, non rosso)
+        st = "on" if j == 0 or pc.get("online") else ("check" if pc.get("checking") else "off")
+        col[pc["id"]] = (j, x0, x0 + colw, st)
         if j == 0:
             color, sub = AMBER, "questo PC"
         else:
-            color, sub = (TEXT, "collegato") if pc.get("online") else (DIM, OFFLINE_TEXT)
+            color, sub = {"on": (TEXT, "collegato"), "off": (DIM, OFFLINE_TEXT), "check": (DIM, CHECKING_TEXT)}[st]
         boxes.append(("box", x0, top, x0 + colw, top + _S_PC_H, color))
         texts.append(("text", x0 + 8, top + 13, _fit(pc.get("name") or "PC", colw - 16),
                       TEXT if j == 0 or pc.get("online") else DIM))
@@ -130,8 +133,8 @@ def _schema_geom(data, w, h):
     # collegamenti tra questo PC e gli altri: su, di lato, giu' (verde acceso, rosso non raggiungibile)
     me_x0, me_x1 = col["me"][1], col["me"][2]
     for k, pc in enumerate(pcs[1:]):
-        j, x0, x1, on = col[pc["id"]]
-        color = OK if on else ERR
+        j, x0, x1, st = col[pc["id"]]
+        color = {"on": OK, "off": ERR}.get(st, DIM)
         y = _S_PAD + 6 * k
         sx = min(me_x1 - 4, me_x0 + colw / 2 + 6 * k)
         ex = x0 + colw / 2
@@ -149,7 +152,8 @@ def _schema_geom(data, w, h):
         texts.append(("text", me_x0 + 8, y0 + 10, _fit("Nessun dispositivo ancora.", w - 2 * _S_PAD - 16), DIM))
     where_box = {}
     for pid, idx in per.items():
-        j, cx0, cx1, on = col[pid]
+        j, cx0, cx1, st = col[pid]
+        on = st == "on"
         show = idx if len(idx) <= room else idx[:max(0, room - 1)]
         tx, bx0 = cx0 + 8, cx0 + 18
         if bx0 + 30 > cx1:
@@ -164,11 +168,11 @@ def _schema_geom(data, w, h):
             boxes.append(("dot", bx0 + 6, by0 + 9, bx0 + 14, by0 + 17, color))
             texts.append(("text", bx0 + 20, by0 + 12, _fit(d.get("name") or "Dispositivo", cx1 - bx0 - 26),
                           TEXT if on else DIM))
-            sub = SCHEMA_STATE.get(d.get("state"), "") if on else OFFLINE_TEXT
+            sub = SCHEMA_STATE.get(d.get("state"), "") if on else (CHECKING_TEXT if st == "check" else OFFLINE_TEXT)
             texts.append(("text", bx0 + 20, by0 + 27, _fit(sub, cx1 - bx0 - 26), DIM if not on else color))
             targets.append((bx0, by0, cx1, by1, i))
             where_box[i] = (bx0, by0, cx1, by1, j)
-        if len(show) < len(idx):
+        if len(show) < len(idx) and room > 0:      # senza spazio nemmeno per una riga: niente "+N altri"
             by0 = y0 + len(show) * (_S_DEV_H + _S_DEV_GAP)
             texts.append(("text", bx0 + 4, by0 + 12, _fit("+%d altri" % (len(idx) - len(show)), cx1 - bx0 - 8), DIM))
     # "anche approvato li'": tratteggio dalla casella del dispositivo alla casella dell'altro PC
@@ -176,7 +180,7 @@ def _schema_geom(data, w, h):
         for pid in devs[i].get("also") or []:
             if pid not in col or col[pid][0] == j:
                 continue
-            k, px0, px1, on = col[pid]
+            k, px0 = col[pid][0], col[pid][1]
             ex = px0 + colw / 2
             sx = bx1 if k > j else bx0
             lines.append(("dash", sx, by0 + _S_DEV_H / 2, ex, pc_bot, DIM))

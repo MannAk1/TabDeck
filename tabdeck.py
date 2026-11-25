@@ -4896,8 +4896,12 @@ SCHEMA_WANT_S = 10         # Schema guardato negli ultimi 10 s (schema_data chia
 SCHEMA_DEV_MAX = 100       # dispositivi di un altro PC presi in considerazione al massimo
 SCHEMA_CACHE = {}          # id del PC -> (istante, stato pulito | None)
 SCHEMA_LAST = {}           # id del PC -> ultimo stato buono (i suoi dispositivi restano visibili se non risponde)
-_SCHEMA = {"want": 0.0, "started": False}
+# want: ultima volta che la finestra ha chiesto lo Schema; since: inizio di questa "visione" (lo Schema torna
+# guardato dopo una pausa): le risposte piu' vecchie non dicono niente, finche' non arriva un giro nuovo il PC
+# e' "in verifica" (non rosso)
+_SCHEMA = {"want": 0.0, "since": 0.0, "started": False}
 _SCHEMA_LOCK = threading.Lock()
+_SCHEMA_WAKE = threading.Event()     # lo Schema torna guardato: il thread chiede subito, senza aspettare 5 s
 
 
 def match_devices(mine, theirs, key, peer_id):
@@ -4973,7 +4977,10 @@ def _schema_loop():
             _schema_step()
         except Exception as e:
             print("[%s] schema: %s" % (time.strftime("%H:%M:%S"), type(e).__name__))
-        _STOP.wait(max(0.5, SCHEMA_POLL_S - (time.monotonic() - t)))
+        if _STOP.is_set():
+            break
+        _SCHEMA_WAKE.wait(max(0.5, SCHEMA_POLL_S - (time.monotonic() - t)))
+        _SCHEMA_WAKE.clear()
 
 
 def _schema_start():
@@ -5547,11 +5554,15 @@ class _App:
         return PEERS.set_trust(peer_id, bool(on))
 
     def schema_data(self):
-        """Per lo Schema della finestra: {"me": {"name"}, "pcs": [{"id","name","online"}], "devices": [{"name",
+        """Per lo Schema della finestra: {"me": {"name"}, "pcs": [{"id","name","online","checking"}],
+        "devices": [{"name",
         "where": id del PC | "me", "also": [PC dove e' anche approvato], "state": active|idle|pending, "mine",
         "id" (solo se mine)}]}. Nessuna rete qui: legge quello che il thread dello Schema ha raccolto.
         where = il PC dove e' stato attivo per ultimo, se attivo da qualche parte; altrimenti la sua casa."""
         now = time.time()
+        if now - _SCHEMA["want"] > SCHEMA_WANT_S:      # di nuovo guardato dopo una pausa: giro subito
+            _SCHEMA["since"] = now
+            _SCHEMA_WAKE.set()
         _SCHEMA["want"] = now
         _schema_start()
         out = {"me": {"name": (peers.safe_name(ME["name"]) if ME else "") or "PC"}, "pcs": [], "devices": []}
@@ -5568,8 +5579,10 @@ class _App:
                 cache, last = dict(SCHEMA_CACHE), dict(SCHEMA_LAST)
             for p in PEERS.peers():
                 pid, c = p["id"], cache.get(p["id"])
-                online = bool(c and c[1] is not None and now - c[0] <= SCHEMA_STALE_S)
-                out["pcs"].append({"id": pid, "name": peers.safe_name(p["name"]) or "PC", "online": online})
+                checking = c is None or c[0] < _SCHEMA["since"]       # nessun giro da quando lo si guarda
+                online = bool(not checking and c[1] is not None and now - c[0] <= SCHEMA_STALE_S)
+                out["pcs"].append({"id": pid, "name": peers.safe_name(p["name"]) or "PC", "online": online,
+                                   "checking": checking})
                 st, full = (c[1] if online else last.get(pid)), PEERS.get(pid)
                 if not st or not full:
                     continue
