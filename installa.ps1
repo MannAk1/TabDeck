@@ -173,10 +173,10 @@ if ($Uninstall) {
     if (Ask "Fermare TabDeck" @("Chiudo TabDeck se e' in esecuzione da questa cartella.") @("Serve per poter togliere i suoi file e impostazioni.")) {
         Act "fermare TabDeck" { Stop-TabDeck }; Ok "TabDeck fermato"
     } else { Skip "TabDeck non fermato" }
-    if (Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue) {
-        if (Ask "Togliere la regola del firewall" @("Tolgo la regola '$RuleName'.", "Windows chiedera' il permesso di amministratore.", "Le altre regole del firewall non vengono toccate.") @("Senza TabDeck non serve piu' tenere aperta la porta $Port.")) {
+    if (Get-NetFirewallRule -DisplayName 'TabDeck*' -ErrorAction SilentlyContinue) {
+        if (Ask "Togliere la regola del firewall" @("Tolgo le regole del firewall di TabDeck (nome 'TabDeck*').", "Windows chiedera' il permesso di amministratore.", "Le altre regole del firewall non vengono toccate.") @("Senza TabDeck non serve piu' tenere aperta la porta $Port.")) {
             $ok = $true
-            Act "Remove-NetFirewallRule -DisplayName '$RuleName'" { $script:ok = Run-Admin @("Remove-NetFirewallRule -DisplayName '$RuleName'") }
+            Act "Remove-NetFirewallRule -DisplayName 'TabDeck*'" { $script:ok = Run-Admin @("Remove-NetFirewallRule -DisplayName 'TabDeck*'") }
             if ($ok) { Ok "regola del firewall tolta" } else { Skip "regola del firewall (toglila da 'Windows Defender Firewall')" }
         } else { Skip "regola del firewall" }
     }
@@ -276,10 +276,13 @@ if (Ask "Scegliere la rete di casa" @("Rete trovata: '$($net.name)' (scheda: $($
 } else { Skip "rete di casa (rilancia installa.bat quando sei sulla rete giusta)" }
 
 # ---------------------------------------------------------------- 3. firewall
-$fwAsked = Ask "Aprire TabDeck al telefono (firewall)" @("Creo la regola del firewall '$RuleName':", "connessioni in arrivo sulla porta TCP $Port, SOLO dalla rete $($net.net), SOLO su reti private.", "Se esiste gia' una regola con questo nome la sostituisco; le altre non le tocco.", "Windows chiedera' il permesso di amministratore.") @("Senza questa regola Windows blocca il telefono.", "Anche con la porta aperta, ogni richiesta deve avere la chiave segreta di TabDeck.")
+# il Python che fara' partire TabDeck: la regola vale SOLO per lui (pythonw.exe, lo stesso del collegamento di avvio)
+$fwProg = Get-PythonW $(if ($py) { $py.exe } else { $null })
+$fwProgQ = $fwProg -replace "'", "''"
+$fwAsked = Ask "Aprire TabDeck al telefono (firewall)" @("Creo la regola del firewall '$RuleName':", "connessioni in arrivo sulla porta TCP $Port, SOLO dalla rete $($net.net), SOLO su reti private, SOLO per il Python di TabDeck ($fwProg).", "Tolgo prima le regole di TabDeck gia' presenti (nome 'TabDeck*'), anche vecchie; le altre non le tocco.", "Windows chiedera' il permesso di amministratore.") @("Senza questa regola Windows blocca il telefono.", "Anche con la porta aperta, ogni richiesta deve avere la chiave segreta di TabDeck.")
 if ($fwAsked) {
-    $admin += "Remove-NetFirewallRule -DisplayName '$RuleName' -ErrorAction SilentlyContinue"
-    $admin += "New-NetFirewallRule -DisplayName '$RuleName' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress '$($net.net)' -Profile Private,Domain | Out-Null"
+    $admin += "Remove-NetFirewallRule -DisplayName 'TabDeck*' -ErrorAction SilentlyContinue"
+    $admin += "New-NetFirewallRule -DisplayName '$RuleName' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress '$($net.net)' -Profile Private,Domain -Program '$fwProgQ' | Out-Null"
 }
 if ($admin.Count -gt 0) {
     $ok = $true
@@ -292,7 +295,7 @@ if ($admin.Count -gt 0) {
 } elseif (-not $fwAsked) { Skip "regola del firewall (il telefono sara' bloccato)" }
 
 # ---------------------------------------------------------------- 4. avvio automatico
-$pyw = Get-PythonW $(if ($py) { $py.exe } else { $null })
+$pyw = $fwProg
 $td = Join-Path $Here "tabdeck.py"
 $t = Lnk-Target
 $extra = if ($t -and -not (Lnk-IsOurs)) { @("ATTENZIONE: sostituisce il collegamento esistente, che avvia: $t") } else { @() }

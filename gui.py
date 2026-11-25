@@ -204,6 +204,22 @@ def schema_hit(targets, x, y):
     return None
 
 
+FIREWALL_TEXT = {
+    "missing": "nessuna regola per TabDeck: telefoni e altri PC non si collegano",
+    "disabled": "la regola di TabDeck e' disattivata",
+    "wide": "la regola e' aperta a indirizzi fuori dalla rete dell'hotspot",
+    "noprogram": "la regola non e' limitata al Python di TabDeck",
+    "program_mismatch": "la regola punta a un altro Python (aggiornato o spostato?)",
+    "duplicate": "ci sono piu' regole per TabDeck",
+}
+
+
+def firewall_text(issues):
+    """Il testo del banner del firewall ("" se non c'e' niente da dire)."""
+    parts = [FIREWALL_TEXT[i] for i in issues if i in FIREWALL_TEXT]
+    return "Firewall: " + "; ".join(parts) if parts else ""
+
+
 def undo_text(info, now):
     """Riga accanto a "Annulla ultima modifica": cosa verrebbe annullato e quando era stato fatto."""
     if not info:
@@ -268,6 +284,17 @@ class Window:
         self.upd.pack(side="right")
         self.stat = tk.Label(r, text="", fg=DIM, bg=BG, font=(FONT, 10), anchor="w")
         self.stat.pack(fill="x", padx=16)
+        # avviso del firewall: visibile solo se il controllo (in sola lettura) trova qualcosa
+        self.fw = tk.Frame(r, bg=PANEL, padx=12, pady=8)
+        self.fw_lbl = tk.Label(self.fw, text="", fg=WARN, bg=PANEL, font=(FONT, 10), anchor="w", justify="left",
+                               wraplength=620)
+        self.fw_lbl.pack(side="left", fill="x", expand=True)
+        self.fw_recheck = self._btn(self.fw, "Ricontrolla", self.firewall_recheck)
+        self.fw_recheck.pack(side="right", padx=(6, 0))
+        self.fw_copy = self._btn(self.fw, "Copia comando (da eseguire come amministratore)", self.firewall_copy,
+                                 fg=AMBER)
+        self.fw_copy.pack(side="right")
+        self.fw_sig, self._fw_fix = None, ""
 
         body = tk.Frame(r, bg=BG)
         body.pack(fill="both", expand=True, padx=16, pady=10)
@@ -408,6 +435,31 @@ class Window:
         if self.mode == "schema":
             self.refresh_schema()
         self.refresh_peers(now)
+        self.refresh_firewall()
+
+    def refresh_firewall(self):
+        fw = self.app.firewall()
+        issues = tuple(fw["issues"]) if fw else ()
+        self._fw_fix = fw["fix"] if fw else ""
+        if issues == self.fw_sig:
+            return
+        self.fw_sig = issues
+        if issues:
+            self.fw_lbl.configure(text=firewall_text(issues))
+            self.fw.pack(fill="x", padx=16, pady=(6, 0), after=self.stat)
+        else:
+            self.fw.pack_forget()
+
+    def firewall_copy(self):
+        if self._fw_fix:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self._fw_fix)
+            self.fw_copy.configure(text="Copiato: incollalo in PowerShell (amministratore)")
+            self.root.after(3000, lambda: self.fw_copy.configure(
+                text="Copia comando (da eseguire come amministratore)"))
+
+    def firewall_recheck(self):
+        self.app.firewall_recheck()
 
     # --- disegno ---
     def draw_qr(self, url):

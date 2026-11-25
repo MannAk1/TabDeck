@@ -1,0 +1,236 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import firewall  # noqa: E402
+
+PY = r"C:\Python312\pythonw.exe"
+SUBNET = "172.20.10.0/28"
+
+
+def rule(**kw):
+    r = {"name": "TabDeck (TCP 8765, hotspot)", "enabled": True, "direction": "Inbound", "action": "Allow",
+         "profile": "Public", "remote": ["172.20.10.0/255.255.255.240"], "protocol": "TCP", "port": "8765",
+         "program": PY}
+    r.update(kw)
+    return r
+
+
+class CheckTest(unittest.TestCase):
+    def chk(self, rules, **kw):
+        return firewall.check(rules, kw.get("port", 8765), kw.get("py", PY), kw.get("subnet", SUBNET))
+
+    def test_good_rule_has_no_issues(self):
+        self.assertEqual(self.chk([rule()]), [])
+
+    def test_owner_current_rule_only_noprogram(self):
+        # regola attuale del proprietario: un solo indirizzo (piu' stretto della rete) e nessun programma
+        r = rule(name="TabDeck (TCP 8765, solo tablet)", remote=["172.20.10.3"], program="Any")
+        self.assertEqual(self.chk([r]), ["noprogram"])
+
+    def test_missing(self):
+        self.assertEqual(self.chk([]), ["missing"])
+
+    def test_other_port_direction_action_do_not_count(self):
+        for kw in ({"port": "9999"}, {"direction": "Outbound"}, {"action": "Block"}, {"protocol": "UDP"}):
+            self.assertEqual(self.chk([rule(**kw)]), ["missing"], kw)
+
+    def test_disabled(self):
+        self.assertEqual(self.chk([rule(enabled=False)]), ["disabled"])
+
+    def test_wide_any_and_localsubnet_and_outside(self):
+        for remote in (["Any"], ["LocalSubnet"], [], ["192.168.1.0/255.255.255.0"], ["172.20.10.3", "10.0.0.5"],
+                       ["172.20.10.0/24"], ["172.20.10.1-172.20.10.200"]):
+            self.assertEqual(self.chk([rule(remote=remote)]), ["wide"], remote)
+
+    def test_inside_subnet_forms_are_not_wide(self):
+        for remote in (["172.20.10.3"], ["172.20.10.0/28"], ["172.20.10.4/255.255.255.252"],
+                       ["172.20.10.2-172.20.10.9"], ["172.20.10.3", "172.20.10.5"]):
+            self.assertEqual(self.chk([rule(remote=remote)]), [], remote)
+
+    def test_program_mismatch_case_insensitive(self):
+        self.assertEqual(self.chk([rule(program=PY.upper())]), [])
+        self.assertEqual(self.chk([rule(program=r"C:\Python311\pythonw.exe")]), ["program_mismatch"])
+        self.assertEqual(self.chk([rule(program=r"C:\Python312\python.exe")]), ["program_mismatch"])
+
+    def test_noprogram_empty_too(self):
+        self.assertEqual(self.chk([rule(program="")]), ["noprogram"])
+
+    def test_duplicate(self):
+        self.assertEqual(self.chk([rule(), rule(name="TabDeck vecchia")]), ["duplicate"])
+
+    def test_port_list_matches(self):
+        self.assertEqual(self.chk([rule(port="80,8765")]), [])
+
+    def test_issue_order(self):
+        r = rule(remote=["Any"], program="Any")
+        self.assertEqual(self.chk([r, rule()]), ["wide", "noprogram", "duplicate"])
+
+
+class FixTest(unittest.TestCase):
+    def test_exact_pieces(self):
+        c = firewall.fix_command(8765, PY, "Public", SUBNET)
+        self.assertIn("Remove-NetFirewallRule -DisplayName 'TabDeck*' -ErrorAction SilentlyContinue; ", c)
+        self.assertIn("New-NetFirewallRule -DisplayName 'TabDeck (TCP 8765, hotspot)' -Direction Inbound "
+                      "-Action Allow -Protocol TCP -LocalPort 8765 -RemoteAddress 172.20.10.0/28 "
+                      "-Profile Public -Program '%s'" % PY, c)
+        self.assertNotIn("\n", c)
+
+    def test_quote_in_path_doubled(self):
+        c = firewall.fix_command(8765, r"C:\O'Neil\pythonw.exe", "Private", "192.168.1.0/24")
+        self.assertTrue(c.endswith(r"-Program 'C:\O''Neil\pythonw.exe'"))
+
+    def test_pick_profile(self):
+        self.assertEqual(firewall.pick_profile([rule(profile="Private")], 8765, "172.20.10.0/28"), "Private")
+        self.assertEqual(firewall.pick_profile([], 8765, "172.20.10.0/28"), "Public")
+        self.assertEqual(firewall.pick_profile([], 8765, "192.168.1.0/24"), "Private")
+        # profilo "Any"/lista non valida per -Profile singolo: ripiega sul predefinito
+        self.assertEqual(firewall.pick_profile([rule(profile="Any")], 8765, "172.20.10.0/28"), "Public")
+
+
+class HelpersTest(unittest.TestCase):
+    def test_subnet_for(self):
+        self.assertEqual(firewall.subnet_for("172.20.10.3"), "172.20.10.0/28")
+        self.assertEqual(firewall.subnet_for("172.20.10.200"), "172.20.10.192/28")
+        self.assertEqual(firewall.subnet_for("192.168.1.77"), "192.168.1.0/24")
+        self.assertIsNone(firewall.subnet_for(None))
+        self.assertIsNone(firewall.subnet_for("nonsense"))
+
+    def test_python_path(self):
+        d = tempfile.mkdtemp()
+        pyd = tempfile.mkdtemp()
+        py, pyw = os.path.join(pyd, "python.exe"), os.path.join(pyd, "pythonw.exe")
+        open(py, "w").close()
+        open(pyw, "w").close()
+        # niente python.txt: l'interprete in uso, python.exe -> pythonw.exe
+        self.assertEqual(firewall.python_path(d, py), pyw)
+        self.assertEqual(firewall.python_path(d, pyw), pyw)
+        with open(os.path.join(d, "python.txt"), "w", encoding="utf-8") as f:
+            f.write(py + "\n")
+        self.assertEqual(firewall.python_path(d, r"C:\altro\python.exe"), pyw)
+        os.remove(pyw)
+        self.assertEqual(firewall.python_path(d, r"C:\altro\python.exe"), py)
+
+
+def _cp(out, code=0):
+    return subprocess.CompletedProcess(["powershell"], code, stdout=out, stderr="")
+
+
+ROW = {"name": "TabDeck (TCP 8765, solo tablet)", "enabled": "True", "direction": "Inbound", "action": "Allow",
+       "profile": "Public", "remote": ["172.20.10.3"], "protocol": "TCP", "port": "8765", "program": "Any"}
+
+
+class ReadRulesTest(unittest.TestCase):
+    def read(self, out, code=0):
+        with mock.patch.object(subprocess, "run", return_value=_cp(out, code)) as m:
+            return firewall.read_rules(), m
+
+    def test_array_and_single_object(self):
+        for out in (json.dumps([ROW]), json.dumps(ROW)):
+            rules, _ = self.read(out)
+            self.assertEqual(len(rules), 1)
+            r = rules[0]
+            self.assertIs(r["enabled"], True)
+            self.assertEqual((r["remote"], r["port"], r["program"], r["profile"]),
+                             (["172.20.10.3"], "8765", "Any", "Public"))
+
+    def test_remote_string_and_enabled_false(self):
+        rules, _ = self.read(json.dumps([dict(ROW, enabled="False", remote="Any")]))
+        self.assertIs(rules[0]["enabled"], False)
+        self.assertEqual(rules[0]["remote"], ["Any"])
+
+    def test_no_rules_is_empty_list(self):
+        self.assertEqual(self.read("")[0], [])
+        self.assertEqual(self.read("[]")[0], [])
+
+    def test_failures_give_none(self):
+        self.assertIsNone(self.read("not json")[0])
+        self.assertIsNone(self.read(json.dumps([ROW]), 1)[0])
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("powershell", 15)):
+            self.assertIsNone(firewall.read_rules())
+        with mock.patch.object(subprocess, "run", side_effect=OSError("no powershell")):
+            self.assertIsNone(firewall.read_rules())
+
+    def test_command_is_read_only_and_hidden(self):
+        _, m = self.read("[]")
+        args, kw = m.call_args
+        script = " ".join(args[0])
+        self.assertIn("Get-NetFirewallRule -DisplayName 'TabDeck*'", script)
+        for bad in ("New-NetFirewallRule", "Set-NetFirewallRule", "Remove-NetFirewallRule", "Enable-", "Disable-"):
+            self.assertNotIn(bad, script)
+        self.assertEqual(kw["timeout"], 15)
+        self.assertEqual(args[0][:3], ["powershell", "-NoProfile", "-Command"])
+        if sys.platform == "win32":
+            self.assertEqual(kw["creationflags"], subprocess.CREATE_NO_WINDOW)
+
+
+class TextTest(unittest.TestCase):
+    def test_every_issue_has_italian_text(self):
+        import gui
+        for issue in ("missing", "disabled", "wide", "noprogram", "program_mismatch", "duplicate"):
+            self.assertTrue(gui.FIREWALL_TEXT[issue])
+        self.assertEqual(gui.firewall_text(["missing", "duplicate"]),
+                         "Firewall: nessuna regola per TabDeck: telefoni e altri PC non si collegano; "
+                         "ci sono piu' regole per TabDeck")
+        self.assertEqual(gui.firewall_text([]), "")
+
+
+class AppTest(unittest.TestCase):
+    def setUp(self):
+        import tabdeck
+        self.td = tabdeck
+        self.saved = (dict(tabdeck.STATUS), dict(tabdeck.FIREWALL), tabdeck.DATA_DIR, tabdeck.PORT)
+        tabdeck.DATA_DIR = tempfile.mkdtemp()
+        tabdeck.PORT = 8765
+        tabdeck.STATUS.update(state="listening", ip="172.20.10.2")
+        self.app = tabdeck._App.__new__(tabdeck._App)
+
+    def tearDown(self):
+        td = self.td
+        td.STATUS.clear()
+        td.STATUS.update(self.saved[0])
+        td.FIREWALL.clear()
+        td.FIREWALL.update(self.saved[1])
+        td.DATA_DIR, td.PORT = self.saved[2], self.saved[3]
+
+    def test_owner_rule_gives_noprogram_and_fix(self):
+        rules = [dict(rule(), remote=["172.20.10.3"], program="Any")]
+        with mock.patch.object(firewall, "read_rules", return_value=rules):
+            self.td.firewall_check()
+        r = self.app.firewall()
+        self.assertEqual(r["issues"], ["noprogram"])
+        self.assertIn("-RemoteAddress 172.20.10.0/28 -Profile Public -Program '", r["fix"])
+        self.assertFalse(self.td.FIREWALL["busy"])
+
+    def test_unreadable_or_no_network_means_no_warning(self):
+        with mock.patch.object(firewall, "read_rules", return_value=None):
+            self.td.firewall_check()
+        self.assertIsNone(self.app.firewall())
+        self.td.STATUS["ip"] = None
+        with mock.patch.object(firewall, "read_rules", return_value=[]) as m:
+            self.td.firewall_check()
+        self.assertIsNone(self.app.firewall())
+        m.assert_not_called()
+
+    def test_no_rules_is_missing(self):
+        with mock.patch.object(firewall, "read_rules", return_value=[]):
+            self.td.firewall_check()
+        self.assertEqual(self.app.firewall()["issues"], ["missing"])
+
+    def test_recheck_runs_one_at_a_time(self):
+        self.td.FIREWALL["busy"] = True
+        with mock.patch.object(self.td.threading, "Thread") as t:
+            self.assertFalse(self.app.firewall_recheck())
+            t.assert_not_called()
+            self.td.FIREWALL["busy"] = False
+            self.assertTrue(self.app.firewall_recheck())
+            t.return_value.start.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

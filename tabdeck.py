@@ -362,6 +362,7 @@ ICONS = {
 import collections
 import ctypes
 import devices
+import firewall
 import peers
 import storico
 import youtube
@@ -5197,6 +5198,36 @@ def yt_open(front):
 
 
 STATUS = {"state": None, "ip": None, "port": None, "adb": []}   # letto dalla finestra sul PC
+FIREWALL = {"result": None, "started": False, "busy": False}    # controllo del firewall (sola lettura), letto dalla finestra
+
+
+def firewall_check():
+    """Legge le regole 'TabDeck*' (PowerShell, solo Get-*) e le confronta con la rete e il Python di questo PC.
+    Se non riesce a leggere, non dice nulla (nessun falso allarme). Non cambia mai il firewall."""
+    try:
+        subnet = firewall.subnet_for(STATUS.get("ip"))
+        rules = firewall.read_rules() if subnet else None
+        if rules is None:
+            FIREWALL["result"] = None
+            return
+        py = firewall.python_path(DATA_DIR, sys.executable)
+        issues = firewall.check(rules, PORT, py, subnet)
+        fix = firewall.fix_command(PORT, py, firewall.pick_profile(rules, PORT, subnet), subnet)
+        FIREWALL["result"] = {"issues": issues, "fix": fix}
+    except Exception as e:
+        print("firewall: %s" % type(e).__name__)
+        FIREWALL["result"] = None
+    finally:
+        FIREWALL["busy"] = False
+
+
+def firewall_recheck():
+    """Controlla in un thread (PowerShell e' lento); una richiesta alla volta."""
+    if FIREWALL["busy"]:
+        return False
+    FIREWALL["busy"] = True
+    threading.Thread(target=firewall_check, name="firewall", daemon=True).start()
+    return True
 _STOP = threading.Event()
 _TRAY = None
 _WINDOW_HIDDEN = lambda: True   # sostituita dalla finestra: serve al riavvio per ripartire uguale
@@ -5470,6 +5501,13 @@ class _App:
         st["update"] = UPD["latest"] if UPD["latest"] and parse_version(UPD["latest"]) > parse_version(VERSION) else None
         return st
 
+    def firewall(self):
+        """{"issues": [...], "fix": comando} dell'ultimo controllo, o None se non letto. Non cambia nulla."""
+        r = FIREWALL["result"]
+        return {"issues": list(r["issues"]), "fix": r["fix"]} if r else None
+
+    firewall_recheck = staticmethod(firewall_recheck)
+
     def pair_url(self):
         ip = STATUS.get("ip") if STATUS.get("state") == "listening" else None
         return "http://%s:%d/?t=%s" % (ip, PORT, SERVER.token) if ip and SERVER is not None else None
@@ -5665,6 +5703,9 @@ def serve_loop(flags):
                     print("[%s] TabDeck in ascolto su %s:%d" % (time.strftime("%H:%M:%S"), host, PORT))   # niente token nel registro
             if host is not None:
                 STATUS.update(state="listening", ip=host, port=PORT)
+                if not FIREWALL["started"]:
+                    FIREWALL["started"] = True
+                    firewall_recheck()           # una volta all'avvio, poi su richiesta ("Ricontrolla")
             # apertura automatica: quando il tablet si collega (cavo USB) o quando cambia l'indirizzo del PC
             if adb and host is not None:
                 devs = adb_devices(adb)
