@@ -195,7 +195,7 @@ class FlowTests(PairingBase):
         self.assertIsNone(self.pa.state())
         self.pa.open(ID_B)
         st = self.pa.state()
-        self.assertEqual(set(st), {"target", "role", "sas", "mine_ok", "peer_ok", "until"})
+        self.assertEqual(set(st), {"target", "role", "sas", "mine_ok", "peer_ok", "until", "ip", "port"})
         self.assertEqual(st["until"], self.clock.t + peers.PAIR_WINDOW)
 
     def test_private_exponent_dropped_after_success(self):

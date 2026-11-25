@@ -295,7 +295,8 @@ class DeviceStore:
     def pending(self):
         with self._lock:
             self._purge(self.now())
-            return [{"id": p["id"], "name": p["name"], "ip": ip, "code": p["code"], "t": p["t"], "via": p.get("via")}
+            return [{"id": p["id"], "name": p["name"], "ip": ip, "code": p["code"], "t": p["t"], "via": p.get("via"),
+                     "ref": p.get("ref")}
                     for ip, p in sorted(self._pend.items(), key=lambda kv: kv[1]["t"])]
 
     def approved(self):

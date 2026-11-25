@@ -466,7 +466,7 @@ class Pairing:
             if a is None:
                 return None
             return {"target": a["target"], "role": a["role"], "sas": a["sas"], "mine_ok": a["mine_ok"],
-                    "peer_ok": a["peer_ok"], "until": a["until"]}
+                    "peer_ok": a["peer_ok"], "until": a["until"], "ip": a["ip"], "port": a["port"]}
 
     def pending_key(self, peer_id):
         """Chiave del tentativo in corso con peer_id (per verificare /peer/confirm e /peer/cancel firmati)."""
