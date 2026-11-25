@@ -17,6 +17,8 @@ import secrets
 import threading
 import time
 
+from devices import ua_name
+
 PROTO = 1                  # versione del protocollo tra PC
 PAIR_WINDOW = 120          # un collegamento non confermato scade dopo 2 minuti
 PAIR_FAILS, PAIR_FAIL_WINDOW, PAIR_LOCK = 3, 600, 1800   # 3 fallimenti in 10 minuti -> collegamenti sospesi 30 minuti
@@ -626,3 +628,37 @@ class Pairing:
             self._att = None
             self._fail()
             return True
+
+
+class Tickets:
+    """Biglietti di passaggio: l'altro PC ne fa uno per un dispositivo che sta arrivando da noi (con il SUO ID per
+    quel dispositivo su questo PC, mai quello dell'altro). Si usa una volta sola, entro 30 s, dallo stesso IP e dalla
+    stessa famiglia di dispositivo (devices.ua_name, non lo User-Agent intero); qualsiasi altro tentativo lo brucia."""
+
+    def __init__(self, now=time.time):
+        self.now = now
+        self._lock = threading.RLock()
+        self._t = {}               # biglietto -> {dev, ip, family, tab, local, t}
+
+    def _purge(self, t):
+        for k in [k for k, v in self._t.items() if t - v["t"] > TICKET_TTL]:
+            del self._t[k]
+
+    def issue(self, dev_id, ip, family, tab, local):
+        if not valid_id(dev_id):
+            raise ValueError("ID dispositivo non valido")
+        with self._lock:
+            t = self.now()
+            self._purge(t)
+            tk = secrets.token_hex(16)
+            self._t[tk] = {"dev": dev_id, "ip": ip, "family": family, "tab": tab, "local": dict(local or {}), "t": t}
+            return tk
+
+    def consume(self, tk, ip, ua):
+        """-> {dev, tab, local} o None. Il biglietto e' bruciato comunque, anche se IP o famiglia non tornano."""
+        with self._lock:
+            self._purge(self.now())
+            v = self._t.pop(tk, None) if isinstance(tk, str) else None
+            if v is None or v["ip"] != ip or v["family"] != ua_name(ua):
+                return None
+            return {"dev": v["dev"], "tab": v["tab"], "local": v["local"]}

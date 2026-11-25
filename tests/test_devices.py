@@ -205,6 +205,96 @@ class DeviceStoreTest(unittest.TestCase):
         s.access(None, "1.2.3.4", UA_IPHONE)
         self.assertEqual(len(s.approved()), 3)
 
+    # --- arrivati da un altro PC ---
+    PEER, PEER2 = "b" * 32, "c" * 32
+    REF, REF2 = "1" * 32, "2" * 32
+
+    def test_admit_via_reuses_id_by_ref(self):
+        s = self.on()
+        a = s.admit_via("1.2.3.4", UA_IPHONE, "iPhone", self.PEER, self.REF)
+        self.assertTrue(s.is_approved(a))
+        self.assertEqual(s.find_via(self.PEER, self.REF), a)
+        self.t[0] += 5
+        self.assertEqual(s.admit_via("1.2.3.9", UA_IPHONE, "iPhone", self.PEER, self.REF), a)
+        self.assertEqual(len(s.approved()), 1)
+        row = s.approved()[0]
+        self.assertEqual((row["via"], row["ref"], row["ip"]), (self.PEER, self.REF, "1.2.3.9"))
+        self.assertNotEqual(s.admit_via("1.2.3.4", UA_IPHONE, "iPhone", self.PEER, self.REF2), a)
+
+    def test_pend_via_then_approve_keeps_ref(self):
+        s = self.on()
+        i = s.pend_via("1.2.3.4", UA_IPHONE, "iPhone", self.PEER, self.REF)
+        self.assertEqual(s.access(i, "1.2.3.4", UA_IPHONE)[0], "pending")
+        self.assertRegex(s.code_of(i), r"^\d{4}$")
+        self.assertIsNone(s.find_via(self.PEER, self.REF))
+        self.assertEqual(s.pend_via("1.2.3.4", UA_IPHONE, "iPhone", self.PEER, self.REF), i)
+        self.assertEqual(len(s.pending()), 1)
+        self.assertTrue(s.approve(i))
+        self.assertEqual(s.find_via(self.PEER, self.REF), i)
+        self.assertEqual(s.access(i, "1.2.3.4", UA_IPHONE)[0], "ok")
+        s2 = self.store()                       # survives a restart
+        self.assertEqual(s2.find_via(self.PEER, self.REF), i)
+        self.assertEqual(s2.admit_via("1.2.3.4", UA_IPHONE, "iPhone", self.PEER, self.REF), i)
+
+    def test_via_device_not_merged_with_local_same_ua_ip(self):
+        s = self.store(fresh=False)
+        _, loc = s.access(None, "1.2.3.4", UA_IPHONE)
+        v = s.admit_via("1.2.3.4", UA_IPHONE, "iPhone", self.PEER, self.REF)
+        self.assertNotEqual(v, loc)
+        self.assertEqual(sorted(x["id"] for x in s.approved()), sorted([loc, v]))
+        _, loc2 = s.access(None, "1.2.3.4", UA_IPHONE)      # a new local id replaces only the local one
+        self.assertEqual(sorted(x["id"] for x in s.approved()), sorted([loc2, v]))
+        v2 = s.admit_via("1.2.3.4", UA_IPHONE, "iPhone", self.PEER2, self.REF)   # other peer: distinct
+        self.assertEqual(len(s.approved()), 3)
+        self.assertNotEqual(v2, v)
+
+    def test_find_via_other_peer_none(self):
+        s = self.on()
+        s.admit_via("1.2.3.4", UA_IPHONE, "iPhone", self.PEER, self.REF)
+        self.assertIsNone(s.find_via(self.PEER2, self.REF))
+        self.assertIsNone(s.find_via(self.PEER, self.REF2))
+        self.assertIsNone(s.find_via(None, None))
+
+    def test_via_ref_validated(self):
+        s = self.on()
+        for via, ref in (("x", self.REF), (self.PEER, "x"), (None, self.REF), (self.PEER, None), (self.PEER, "A" * 32)):
+            with self.assertRaises(ValueError):
+                s.admit_via("1.2.3.4", UA_IPHONE, "iPhone", via, ref)
+            with self.assertRaises(ValueError):
+                s.pend_via("1.2.3.4", UA_IPHONE, "iPhone", via, ref)
+
+    def test_local_rows_have_no_via_and_old_files_load(self):
+        s = self.store(fresh=False)
+        s.access(None, "1.2.3.4", UA_TAB)
+        self.assertEqual([(x["via"], x["ref"]) for x in s.approved()], [(None, None)])
+        old = "e" * 32
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"require": True, "devices": {old: {"name": "Old", "ua": "u", "ip": "1.1.1.1", "added": 1, "last": 2}}}, f)
+        s = self.store()
+        self.assertEqual([(x["id"], x["via"], x["ref"]) for x in s.approved()], [(old, None, None)])
+
+    def test_pending_local_at_same_ip_does_not_inherit_via(self):
+        s = self.on()
+        s.pend_via("1.2.3.4", UA_IPHONE, "iPhone", self.PEER, self.REF)
+        _, loc = s.access(None, "1.2.3.4", UA_IPHONE)       # same IP: same request, local device now
+        self.assertTrue(s.approve(loc))
+        self.assertIsNone(s.find_via(self.PEER, self.REF))
+        self.assertEqual([x["via"] for x in s.approved()], [None])
+
+    def test_pend_via_respects_refuse(self):
+        s = self.on()
+        i = s.pend_via("1.2.3.4", UA_IPHONE, "iPhone", self.PEER, self.REF)
+        s.refuse(i)
+        j = s.pend_via("1.2.3.4", UA_IPHONE, "iPhone", self.PEER, self.REF)
+        self.assertEqual(s.pending(), [])
+        self.assertIsNone(s.code_of(j))
+
+    def test_pend_via_same_device_new_ip_keeps_one_pending(self):
+        s = self.on()
+        i = s.pend_via("1.2.3.4", UA_IPHONE, "iPhone", self.PEER, self.REF)
+        self.assertEqual(s.pend_via("1.2.3.9", UA_IPHONE, "iPhone", self.PEER, self.REF), i)
+        self.assertEqual([(x["id"], x["ip"]) for x in s.pending()], [(i, "1.2.3.9")])
+
 
 if __name__ == "__main__":
     unittest.main()
