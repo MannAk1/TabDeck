@@ -188,7 +188,7 @@ class SwitchTest(unittest.TestCase):
     def test_tk_sets_cookie_with_local_id(self):
         dev = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)
         tk = tabdeck.TICKETS.issue(dev, "127.0.0.1", devices.ua_name(UA), "hd2", {"fs": "off"})
-        st, page, cookies = self.req("GET", "/?tk=" + tk)
+        st, page, cookies = self.req("GET", "/?h=1&tk=" + tk)
         self.assertEqual(st, 200)
         self.assertEqual(self.cookie(cookies, "tdd"), dev)
         self.assertEqual(self.cookie(cookies, "td"), TOKEN)
@@ -198,7 +198,7 @@ class SwitchTest(unittest.TestCase):
         dev = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)
         tk = tabdeck.TICKETS.issue(dev, "127.0.0.1", devices.ua_name(UA), "zz",
                                    {"fs": "off", "zz": "x", "kb": "<b>", "mb": "left"})
-        st, page, _c = self.req("GET", "/?tk=" + tk)
+        st, page, _c = self.req("GET", "/?h=1&tk=" + tk)
         self.assertEqual(st, 200)
         self.assertEqual(self.js_global(page, "LOCALIN"), {"fs": "off", "mb": "left"})
 
@@ -206,12 +206,12 @@ class SwitchTest(unittest.TestCase):
         dev = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)
         fam = devices.ua_name(UA)
         tk = tabdeck.TICKETS.issue(dev, "127.0.0.1", fam, None, {})
-        self.assertEqual(self.req("GET", "/?tk=" + tk)[0], 200)
+        self.assertEqual(self.req("GET", "/?h=1&tk=" + tk)[0], 200)
         for t in (tk,                                                          # gia' usato
                   tabdeck.TICKETS.issue(dev, "127.0.0.2", fam, None, {}),      # altro IP
                   tabdeck.TICKETS.issue(dev, "127.0.0.1", "iPad", None, {}),   # altra famiglia
                   "zz", "../x"):
-            st, page, cookies = self.req("GET", "/?tk=" + t)
+            st, page, cookies = self.req("GET", "/?h=1&tk=" + t)
             self.assertEqual(st, 403)
             self.assertIn("localStorage", page)                               # recover.html
             self.assertIsNone(self.cookie(cookies, "tdd"))
@@ -221,7 +221,7 @@ class SwitchTest(unittest.TestCase):
         tk = tabdeck.TICKETS.issue(dev, "127.0.0.1", devices.ua_name(UA), None, {})
         s = socket.create_connection(("127.0.0.1", tabdeck.PORT), timeout=5)
         try:
-            s.sendall(("GET /?tk=%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUser-Agent: %s\r\n\r\n"
+            s.sendall(("GET /?tk=%s&h=1 HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUser-Agent: %s\r\n\r\n"
                        % (tk, tabdeck.PORT, UA)).encode())
             data = b""
             while b"\r\n\r\n" not in data:
@@ -238,16 +238,102 @@ class SwitchTest(unittest.TestCase):
         finally:
             s.close()
 
+    # --- rimbalzo: il primo passaggio arriva da un altro sito, senza i cookie SameSite=Strict ---
+    def test_tk_first_hit_bounces_without_consuming(self):
+        dev = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)
+        tk = tabdeck.TICKETS.issue(dev, "127.0.0.1", devices.ua_name(UA), "hd2", {"fs": "off"})
+        st, page, cookies = self.req("GET", "/?tk=" + tk)
+        self.assertEqual(st, 200)
+        self.assertIn('location.replace("/?tk=%s&h=1"' % tk, page)
+        self.assertIn('localStorage.getItem("tdd")', page)
+        self.assertNotIn(TOKEN, page)
+        self.assertNotIn("Desktop", page)
+        self.assertNotIn(dev, page)
+        self.assertEqual(cookies, [])
+        st, page, cookies = self.req("GET", "/?tk=%s&h=1" % tk)       # il biglietto vale ancora
+        self.assertEqual((st, self.cookie(cookies, "tdd")), (200, dev))
+
+    def test_bounce_with_invalid_tk_gets_recover_page(self):
+        for t in ("zz", "%3C/script%3E", "CD" * 16, "cd" * 16 + "0"):
+            st, page, _c = self.req("GET", "/?tk=" + t)
+            self.assertEqual(st, 403, t)
+            self.assertNotIn("h=1", page)
+
+    def test_h1_with_saved_home_id_merges(self):
+        key = self.link()
+        tabdeck.PEERS.set_trust(B_ID, True)
+        home = self.approved_dev()
+        tk = self.b_ticket(key)
+        minted = self.store.find_via(B_ID, REF)
+        st, _p, cookies = self.req("GET", "/?tk=%s&h=1&d=%s" % (tk, home))     # nessun cookie, ID da localStorage
+        self.assertEqual((st, self.cookie(cookies, "tdd")), (200, home))
+        self.assertFalse(self.store.is_approved(minted))
+        self.assertEqual(self.store.find_via(B_ID, REF), home)
+        self.assertEqual([d["id"] for d in self.store.approved()], [home])
+
+    def test_h1_with_unapproved_or_invalid_saved_id_no_merge(self):
+        key = self.link()
+        tabdeck.PEERS.set_trust(B_ID, True)
+        for saved in (devices.new_id(), "zz", "<b>"):
+            tk = self.b_ticket(key)
+            minted = self.store.find_via(B_ID, REF)
+            st, _p, cookies = self.req("GET", "/?tk=%s&h=1&d=%s" % (tk, quote(saved)))
+            self.assertEqual((st, self.cookie(cookies, "tdd")), (200, minted), saved)
+            self.assertTrue(self.store.is_approved(minted))
+            self.assertFalse(self.store.is_approved(saved))
+            self.assertEqual(self.store.approved()[0]["aliases"], {})
+
+    def test_h1_replay_fails(self):
+        dev = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)
+        tk = tabdeck.TICKETS.issue(dev, "127.0.0.1", devices.ua_name(UA), None, {})
+        self.assertEqual(self.req("GET", "/?tk=%s&h=1" % tk)[0], 200)
+        st, page, cookies = self.req("GET", "/?tk=%s&h=1" % tk)
+        self.assertEqual(st, 403)
+        self.assertIn("localStorage", page)
+        self.assertIsNone(self.cookie(cookies, "tdd"))
+
+    def test_log_masks_saved_device_id(self):
+        self.assertEqual(tabdeck._LOG_TOKEN_RE.sub(r"\1***", "GET /?tk=abc&h=1&d=def HTTP/1.1"),
+                         "GET /?tk=***&h=1&d=*** HTTP/1.1")
+
+    def test_arrival_wait_page_has_no_token(self):
+        key = self.link()
+        st, page, _c = self.req("GET", "/?h=1&tk=" + self.b_ticket(key))
+        self.assertIn('class="pending"', page)
+        self.assertNotIn(TOKEN, page)
+
+    # --- Ruling 9: senza fiducia resta in attesa anche con l'approvazione spenta ---
+    def test_require_off_trust_off_stays_pending(self):
+        self.store.set_require(False)
+        key = self.link()
+        st, page, cookies = self.req("GET", "/?h=1&tk=" + self.b_ticket(key))
+        pend = self.cookie(cookies, "tdd")
+        self.assertEqual(st, 200)
+        self.assertIn('class="pending"', page)
+        # anche chi ha il token resta in attesa
+        st, data, _c = self.req("GET", "/devstate", {"X-Token": TOKEN, "X-Device": pend})
+        self.assertEqual(json.loads(data)["state"], "pending")
+        st, page, _c = self.req("GET", "/", {"X-Token": TOKEN, "X-Device": pend})
+        self.assertIn('class="pending"', page)
+        self.assertFalse(self.store.is_approved(pend))
+        self.assertTrue(self.store.approve(pend))
+        st, data, _c = self.req("GET", "/devstate", {"Cookie": "tdd=" + pend})
+        self.assertEqual(json.loads(data)["state"], "ok")
+        st, page, _c = self.req("GET", "/", {"Cookie": "tdd=" + pend})
+        self.assertEqual(st, 200)
+        self.assertNotIn('class="pending"', page)
+        self.assertEqual(self.store.find_via(B_ID, REF), pend)
+
     def test_tk_failed_but_approved_cookie_gets_page(self):
         dev = self.approved_dev()
-        st, _p, _c = self.req("GET", "/?tk=" + "cd" * 16, {"Cookie": "tdd=" + dev})
+        st, _p, _c = self.req("GET", "/?h=1&tk=" + "cd" * 16, {"Cookie": "tdd=" + dev})
         self.assertEqual(st, 200)
 
     def test_trust_off_tk_lands_on_wait_page(self):
         key = self.link()
         tk = self.b_ticket(key)
         pend = self.store.pending()
-        st, page, cookies = self.req("GET", "/?tk=" + tk)
+        st, page, cookies = self.req("GET", "/?h=1&tk=" + tk)
         self.assertEqual(st, 200)
         self.assertIn(pend[0]["code"], page)
         self.assertIn('class="pending"', page)
@@ -257,11 +343,11 @@ class SwitchTest(unittest.TestCase):
     def test_removed_device_readmitted_with_trust_on(self):
         key = self.link()
         tabdeck.PEERS.set_trust(B_ID, True)
-        st, _p, cookies = self.req("GET", "/?tk=" + self.b_ticket(key))
+        st, _p, cookies = self.req("GET", "/?h=1&tk=" + self.b_ticket(key))
         first = self.cookie(cookies, "tdd")
         self.assertEqual(st, 200)
         self.store.remove(first)
-        st, _p, cookies = self.req("GET", "/?tk=" + self.b_ticket(key))
+        st, _p, cookies = self.req("GET", "/?h=1&tk=" + self.b_ticket(key))
         again = self.cookie(cookies, "tdd")
         self.assertEqual(st, 200)
         self.assertTrue(self.store.is_approved(again))
@@ -271,11 +357,11 @@ class SwitchTest(unittest.TestCase):
         key = self.link()
         self.b_ticket(key)
         self.store.approve(self.store.pending()[0]["id"])
-        st, _p, cookies = self.req("GET", "/?tk=" + self.b_ticket(key))
+        st, _p, cookies = self.req("GET", "/?h=1&tk=" + self.b_ticket(key))
         dev = self.cookie(cookies, "tdd")
         self.assertEqual(st, 200)
         self.store.remove(dev)
-        st, page, cookies = self.req("GET", "/?tk=" + self.b_ticket(key))
+        st, page, cookies = self.req("GET", "/?h=1&tk=" + self.b_ticket(key))
         self.assertEqual(st, 200)
         self.assertIn('class="pending"', page)
         self.assertFalse(self.store.is_approved(self.cookie(cookies, "tdd")))
@@ -288,14 +374,14 @@ class SwitchTest(unittest.TestCase):
         tk = self.b_ticket(key)
         minted = self.store.find_via(B_ID, REF)
         self.assertNotEqual(minted, home)
-        st, _p, cookies = self.req("GET", "/?tk=" + tk, {"Cookie": "tdd=" + home})
+        st, _p, cookies = self.req("GET", "/?h=1&tk=" + tk, {"Cookie": "tdd=" + home})
         self.assertEqual(st, 200)
         self.assertEqual(self.cookie(cookies, "tdd"), home)
         self.assertFalse(self.store.is_approved(minted))           # la voce nuova se ne va
         self.assertEqual(self.store.find_via(B_ID, REF), home)
         # il passaggio dopo arriva direttamente come home, che resta un dispositivo locale
         tk = self.b_ticket(key)
-        st, _p, cookies = self.req("GET", "/?tk=" + tk)
+        st, _p, cookies = self.req("GET", "/?h=1&tk=" + tk)
         self.assertEqual(self.cookie(cookies, "tdd"), home)
         row = next(d for d in self.store.approved() if d["id"] == home)
         self.assertEqual((row["via"], row["name"]), (None, "iPhone"))
@@ -306,7 +392,7 @@ class SwitchTest(unittest.TestCase):
         home = self.approved_dev()
         tk = self.b_ticket(key)
         self.assertEqual(len(self.store.pending()), 1)
-        st, page, cookies = self.req("GET", "/?tk=" + tk, {"X-Device": home})
+        st, page, cookies = self.req("GET", "/?h=1&tk=" + tk, {"X-Device": home})
         self.assertEqual(st, 200)
         self.assertNotIn('class="pending"', page)
         self.assertEqual(self.cookie(cookies, "tdd"), home)
@@ -318,7 +404,7 @@ class SwitchTest(unittest.TestCase):
         old = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)   # gia' visto prima: non e' nuovo
         home = self.approved_dev()
         tk = self.b_ticket(key)
-        st, _p, cookies = self.req("GET", "/?tk=" + tk, {"Cookie": "tdd=" + home})
+        st, _p, cookies = self.req("GET", "/?h=1&tk=" + tk, {"Cookie": "tdd=" + home})
         self.assertEqual((st, self.cookie(cookies, "tdd")), (200, home))
         self.assertTrue(self.store.is_approved(old))
 
@@ -328,7 +414,7 @@ class SwitchTest(unittest.TestCase):
         stranger = devices.new_id()
         tk = self.b_ticket(key)
         minted = self.store.find_via(B_ID, REF)
-        st, _p, cookies = self.req("GET", "/?tk=" + tk, {"Cookie": "tdd=" + stranger})
+        st, _p, cookies = self.req("GET", "/?h=1&tk=" + tk, {"Cookie": "tdd=" + stranger})
         self.assertEqual(st, 200)
         self.assertEqual(self.cookie(cookies, "tdd"), minted)
         self.assertTrue(self.store.is_approved(minted))
@@ -412,6 +498,27 @@ class DeviceAliasTest(unittest.TestCase):
         self.assertEqual(self.store.admit_via("127.0.0.1", UA, "X", B_ID, REF), self.home)
         row = self.store.approved()[0]
         self.assertEqual((row["via"], row["name"]), (None, "iPhone"))
+
+    def test_via_wait_survives_expiry_with_require_off(self):
+        clock = [1000.0]
+        store = devices.DeviceStore(self.path + "2", fresh_install=False, now=lambda: clock[0])
+        dev = store.pend_via("127.0.0.9", UA, "iPhone", B_ID, REF)
+        self.assertEqual(store.access(dev, "127.0.0.9", UA), ("pending", dev))
+        clock[0] += devices.PENDING_TTL + 5                  # il codice scade
+        self.assertEqual(store.pending(), [])
+        self.assertEqual(store.access(dev, "127.0.0.9", UA), ("pending", dev))   # nuova richiesta, non approvato
+        p = store.pending()
+        self.assertEqual([(x["id"], x["via"], x["ref"]) for x in p], [(dev, B_ID, REF)])
+        self.assertTrue(store.approve(dev))
+        self.assertEqual(store.find_via(B_ID, REF), dev)
+        self.assertEqual(store.access(dev, "127.0.0.9", UA), ("ok", dev))
+
+    def test_via_wait_refused_stays_out_with_require_off(self):
+        store = devices.DeviceStore(self.path + "3", fresh_install=False)
+        dev = store.pend_via("127.0.0.9", UA, "iPhone", B_ID, REF)
+        store.refuse(dev)
+        self.assertEqual(store.access(dev, "127.0.0.9", UA), ("refused", dev))
+        self.assertFalse(store.is_approved(dev))
 
     def test_drop_pending(self):
         p = self.store.pend_via("127.0.0.9", UA, "iPhone", B_ID, REF)

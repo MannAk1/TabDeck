@@ -70,6 +70,7 @@ class DeviceStore:
         except (OSError, ValueError, AttributeError):
             self.require = bool(fresh_install)
         self._pend = {}            # ip -> {id, code, t, name, ua, via, ref}
+        self._via_wait = {}        # ID in attesa arrivati da un altro PC senza fiducia -> {name, ua, via, ref}
         self._block_ip, self._block_id = {}, {}
         self._refusals = collections.deque()
         self.locked_until = 0.0
@@ -108,6 +109,7 @@ class DeviceStore:
         niente doppioni, e il nome dato con Rinomina resta. Un dispositivo arrivato da un altro PC (via, ref) e uno
         locale, o arrivato da un PC diverso, sono sempre voci distinte."""
         ua = (ua or "")[:200]
+        self._via_wait.pop(dev_id, None)   # approvato: non e' piu' in attesa
         aliases = dict((self._dev.get(dev_id) or {}).get("aliases") or {})   # gli alias restano (vedi add_alias)
         for old in [i for i, d in self._dev.items() if i != dev_id and d.get("ua") == ua and d.get("ip") == ip
                     and d.get("via") == via and d.get("ref") == ref]:
@@ -139,6 +141,11 @@ class DeviceStore:
                 d["last"], d["ip"] = t, ip
                 self._last_dirty = True
                 return "ok", dev_id
+            w = self._via_wait.get(dev_id)
+            if w is not None:
+                # arrivato da un altro PC senza fiducia: resta in attesa finche' lo si approva, anche con
+                # l'approvazione spenta (mai approvato da solo, mai diventa un dispositivo locale)
+                return self._wait_via(dev_id, ip, w, t), dev_id
             if not self.require:
                 self._add(dev_id, ua_name(ua), ua, ip, t)
                 self._changed()
@@ -158,6 +165,20 @@ class DeviceStore:
                 p["via"] = p["ref"] = None
             return "pending", dev_id
 
+    def _wait_via(self, dev_id, ip, w, t):
+        """Stato di un ID di _via_wait: la sua richiesta (ricreata con un codice nuovo se e' scaduta)."""
+        self._purge(t)
+        if dev_id in self._block_id or ip in self._block_ip:
+            return "refused"
+        if self.locked_until > t:
+            return "locked"
+        if self._pending_of(dev_id)[1] is None:
+            if ip in self._pend:
+                return "pending"          # una richiesta per IP: c'e' gia' quella di un altro
+            self._pend[ip] = dict(w, id=dev_id, code="%04d" % secrets.randbelow(10000), t=t)
+            self._changed()
+        return "pending"
+
     # --- azioni dalla finestra sul PC ---
     def _pending_of(self, dev_id):
         for ip, p in self._pend.items():
@@ -171,6 +192,7 @@ class DeviceStore:
             if p is None:
                 return False
             del self._pend[ip]
+            self._via_wait.pop(dev_id, None)
             t = self.now()
             self._add(dev_id, p["name"], p["ua"], ip, t, p.get("via"), p.get("ref"))
             self._changed()
@@ -221,6 +243,7 @@ class DeviceStore:
     def drop_pending(self, dev_id):
         """Toglie una richiesta in attesa senza bloccare nulla (non e' un Rifiuta)."""
         with self._lock:
+            self._via_wait.pop(dev_id, None)
             ip, p = self._pending_of(dev_id)
             if p is None:
                 return False
@@ -264,6 +287,7 @@ class DeviceStore:
                     return x["id"]
             dev_id = new_id()
             if ip in self._block_ip or self.locked_until > t:
+                self._via_wait[dev_id] = {"name": name, "ua": (ua or "")[:200], "via": via, "ref": ref}
                 return dev_id             # niente attesa: chi chiede non vedra' un codice
             p = self._pend.get(ip)
             if p is not None:
@@ -271,6 +295,7 @@ class DeviceStore:
             else:
                 self._pend[ip] = {"id": dev_id, "code": "%04d" % secrets.randbelow(10000), "t": t,
                                   "name": name, "ua": (ua or "")[:200], "via": via, "ref": ref}
+            self._via_wait[dev_id] = {"name": name, "ua": (ua or "")[:200], "via": via, "ref": ref}
             self._changed()
             return dev_id
 

@@ -3912,11 +3912,12 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, render_page(self.server.token, dev or "", localin), "text/html; charset=utf-8",
                           {"Set-Cookie": cookies})
 
-    def _arrive(self, tk):
+    def _arrive(self, tk, saved=""):
         """GET /?tk=: dispositivo mandato qui da un altro PC. Biglietto valido (una volta, stesso IP e famiglia) ->
         pagina (approvato) o pagina d'attesa col codice, e True; False (niente risposta) se il biglietto non vale.
-        Ritorno a casa: se il browser ha gia' un ID approvato qui diverso da quello del biglietto, si resta quello e
-        (via, ref) gli diventa alias."""
+        Ritorno a casa: se il browser ha gia' un ID approvato qui (cookie/X-Device, o saved = localStorage passato
+        dalla pagina di rimbalzo) diverso da quello del biglietto, si resta quello e (via, ref) gli diventa alias.
+        La pagina d'attesa qui non riceve il token: chi arriva da un altro PC entra solo se approvato."""
         store, tickets = DEVICES, TICKETS
         if store is None or tickets is None or not _TK_RE.match(tk):
             return False
@@ -3924,8 +3925,9 @@ class Handler(BaseHTTPRequestHandler):
         t = tickets.consume(tk, ip, ua)
         if t is None:
             return False
-        dev, home = t["dev"], self._dev_id()
-        if home and home != dev and store.is_approved(home):
+        dev = t["dev"]
+        home = next((h for h in (self._dev_id(), saved) if h != dev and store.is_approved(h)), None)
+        if home:
             _merge_home(store, home, dev)
             dev = home
         localin = clean_local(t["local"])
@@ -3939,7 +3941,7 @@ class Handler(BaseHTTPRequestHandler):
         else:      # mai access() qui: con l'approvazione spenta registrerebbe come approvato chi e' in attesa
             st = "pending" if store.code_of(dev) else ("locked" if store.locked_until > store.now() else "refused")
         code = store.code_of(dev) if st == "pending" else None
-        self._send(200 if st == "pending" else 403, render_wait(self.server.token, st, code),
+        self._send(200 if st == "pending" else 403, render_wait("", st, code),
                    "text/html; charset=utf-8", {"Set-Cookie": self._dev_cookie(dev)})
         return True
 
@@ -3989,7 +3991,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(403, "403 Forbidden")
             return self._send(200, render_pair(bound, self.server.token), "text/html; charset=utf-8")
         if u.path == "/" and "tk" in q:   # arrivo da un altro PC con un biglietto (niente token)
-            if self._arrive((q.get("tk") or [""])[0]):
+            tk = (q.get("tk") or [""])[0]
+            if _TK_RE.match(tk) and (q.get("h") or [""])[0] != "1":
+                # primo passaggio: navigazione da un altro sito, i cookie SameSite=Strict non arrivano. Una pagina
+                # minima (niente dati, niente token, biglietto NON usato) ricarica da qui con h=1: ora i cookie ci
+                # sono, e l'ID salvato nel browser va in d= (prova del ritorno a casa)
+                return self._send(200, BOUNCE_HTML % tk, "text/html; charset=utf-8")
+            if self._arrive(tk, (q.get("d") or [""])[0]):
                 return
             # biglietto scaduto, gia' usato o d'altri: come un token sbagliato (un ID approvato entra lo stesso)
         st, dev = self._auth(q, create=u.path in ("/", "/devstate"))
@@ -4600,7 +4608,7 @@ class Handler(BaseHTTPRequestHandler):
                                             self.client_address[0], msg))
 
 
-_LOG_TOKEN_RE = re.compile(r"([?&](?:t|tk)=)[^&\s]+")   # token e biglietti di passaggio
+_LOG_TOKEN_RE = re.compile(r"([?&](?:t|tk|d)=)[^&\s]+")   # token, biglietti di passaggio, ID dispositivo
 
 
 def find_adb():
@@ -4662,6 +4670,13 @@ LOCAL_OK = {"fs": ("on", "off"), "kbpos": ("left", "right", "top", "bottom"), "k
 _TS_RE = re.compile(r"^\d{1,12}$")
 _SIG_RE = re.compile(r"^[0-9a-f]{64}$")
 _TK_RE = re.compile(r"^[0-9a-f]{32}$")     # biglietto di passaggio (peers.Tickets)
+# rimbalzo di /?tk= (il biglietto, gia' controllato: 32 esadecimali, va nello script cosi' com'e')
+BOUNCE_HTML = ('<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+               '<title>TabDeck</title></head><body style="background:#0a0b08"><script>(function () {'
+               ' var id = ""; try { id = localStorage.getItem("tdd") || ""; } catch (e) {}'
+               ' if (!/^[0-9a-f]{32}$/.test(id)) { id = ""; }'
+               ' location.replace("/?tk=%s&h=1" + (id ? "&d=" + id : ""));'
+               ' })();</script></body></html>')
 _FRESH = {}                # ID creati da un biglietto (/peer/ticket) -> quando: si possono togliere al ritorno a casa
 _FRESH_LOCK = threading.Lock()
 
