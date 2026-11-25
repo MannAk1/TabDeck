@@ -93,6 +93,12 @@ function paintLocal() {
     if (k === "fs") { if (v === "off") { if (document.fullscreenElement) { document.exitFullscreen(); } } else { goFull(); } }
   }, false);
 });
+/* opzioni arrivate con questo dispositivo da un altro PC: valgono subito e restano nel browser (la scheda no: e' sotto) */
+if (LOCALIN) {
+  for (var lk in LOCALIN) {
+    if (lk !== "tab" && LOCAL_OK.hasOwnProperty(lk) && LOCAL_OK[lk].indexOf(LOCALIN[lk]) >= 0) { setLocal(lk, LOCALIN[lk]); }
+  }
+}
 paintLocal();
 if (!document.documentElement.requestFullscreen) {
   var fsOpt = document.querySelector('.lseg[data-l="fs"]');
@@ -1901,7 +1907,7 @@ fan.addEventListener("click", function (e) {
     if (b) { fanPick(b); } else { hot(null); }   /* lasciato nel vuoto: il ventaglio resta aperto per un tocco */
   }, false);
   home.addEventListener("contextmenu", function (e) { e.preventDefault(); skip = true; fanOpen(); }, false);   /* clic destro sul PC */
-  [].forEach.call(document.querySelectorAll(".nsq"), function (q) {
+  [].forEach.call(document.querySelectorAll(".nsq[data-q]"), function (q) {
     q.addEventListener("click", function () {
       if (q === home) {
         if (skip) { skip = false; return; }
@@ -1913,6 +1919,46 @@ fan.addEventListener("click", function (e) {
   });
   cls(home, "cur", curTab === "grid");
 })();
+/* altri PC: il quadrato PC apre l'elenco; un tocco su un PC acceso porta questo dispositivo la' (con opzioni e scheda) */
+var pcPop = document.getElementById("pcpop"), pcSq = document.getElementById("pcsq"), pcBusy = false;
+function pcClose() { cls(pcPop, "show", false); }
+function pcSwitch(id, nm) {
+  if (pcBusy) { return; }
+  pcBusy = true; pcClose(); status("", nm);
+  function fail(n) { pcBusy = false; status("err", n + " non risponde"); }
+  post("/switch", "to=" + encodeURIComponent(id) + "&tab=" + encodeURIComponent(curTab) + "&local=" + encodeURIComponent(JSON.stringify(LOCAL)),
+    function (code, txt) {
+      var j = null;
+      if (code === 200) { try { j = JSON.parse(txt); } catch (e) {} }
+      if (j && typeof j.url === "string") { location.replace(j.url); return; }
+      fail(j && j.err === "down" && j.name ? String(j.name) : nm);
+    }, 8000);
+}
+function pcOpen() {
+  var i, pc, row, dot, nmEl;
+  while (pcPop.firstChild) { pcPop.removeChild(pcPop.firstChild); }
+  for (i = 0; i < PCS.length; i++) {
+    pc = PCS[i]; row = document.createElement("div"); dot = document.createElement("span"); nmEl = document.createElement("span");
+    row.className = "pcr" + (pc.me ? " me" : "") + (pc.on ? "" : " off");
+    dot.className = "pcd" + (pc.on ? " on" : "");
+    nmEl.className = "pcn"; nmEl.textContent = String(pc.name);
+    row.appendChild(dot); row.appendChild(nmEl);
+    if (pc.me) { var ck2 = document.createElement("span"); ck2.className = "pck"; ck2.textContent = "✓"; row.appendChild(ck2); }
+    else if (pc.on) { (function (id, n) { row.addEventListener("click", function () { pcSwitch(id, n); }, false); })(pc.id, String(pc.name)); }
+    pcPop.appendChild(row);
+  }
+  pcPop.style.bottom = Math.max(0, window.innerHeight - document.getElementById("bar").getBoundingClientRect().top + 6) + "px";
+  cls(pcPop, "show", true);
+}
+if (PCS.length >= 2) {
+  cls(pcSq, "show", true); cls(document.getElementById("pcname"), "show", true);
+  pcSq.textContent = (PCNAME.charAt(0) || "P").toUpperCase();
+  setText(document.getElementById("pcname"), PCNAME);
+  pcSq.addEventListener("click", function () { if (pcPop.classList.contains("show")) { pcClose(); } else { fanClose(); pcOpen(); } }, false);
+  document.addEventListener("click", function (e) {   /* un tocco fuori chiude l'elenco */
+    if (pcPop.classList.contains("show") && !(e.target.closest && (e.target.closest("#pcpop") || e.target.closest("#pcsq")))) { pcClose(); }
+  }, true);
+}
 [].forEach.call(document.getElementsByClassName("tab"), function (t) {
   t.addEventListener("click", function () { showTab(t.getAttribute("data-tab")); cls(navPop, "show", false); }, false);
 });
@@ -1949,6 +1995,7 @@ function gestureEnd(e) {
 document.addEventListener("touchend", gestureEnd, false);      /* fase di bolla: dopo i tasti */
 document.addEventListener("touchcancel", gestureEnd, false);
 try { var savedTab = localStorage.getItem("tabdeck_tab"); if (TABS.indexOf(savedTab) > 0) { showTab(savedTab); } } catch (e) {}
+if (LOCALIN && typeof LOCALIN.tab === "string" && TABS.indexOf(LOCALIN.tab) >= 0) { showTab(LOCALIN.tab); }   /* la scheda che era aperta sull'altro PC */
 if (TABS.indexOf(HASH) >= 0) { showTab(HASH); }
 if (HASH.indexOf("set") === 0) { setOpen(true); setTab(HASH.split("-")[1] || "fav"); }
 [].forEach.call(document.querySelectorAll(".b, #hd2all .s"), bind);

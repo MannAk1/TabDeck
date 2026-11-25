@@ -58,6 +58,14 @@ class WebAppTest(unittest.TestCase):
         self.assertIn('rel="manifest" href="/manifest.json?t=%s"' % TOKEN, body)
         self.assertIn('name="apple-mobile-web-app-capable" content="yes"', body)
 
+    def test_page_has_pc_switch_ui_and_no_open_slots(self):
+        with urllib.request.urlopen(self.base + "/?t=" + TOKEN, timeout=10) as r:
+            body = r.read().decode("utf-8")
+        for needle in ('id="pcsq"', 'id="pcpop"', 'id="pcname"'):
+            self.assertIn(needle, body)
+        for slot in ("__PCS__", "__PCNAME__", "__LOCALIN__"):
+            self.assertNotIn(slot, body)
+
 
 if __name__ == "__main__":
     unittest.main()
