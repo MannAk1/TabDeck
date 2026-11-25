@@ -4,7 +4,7 @@ Due PC si collegano con Diffie-Hellman su campo finito (RFC 7919 ffdhe3072, g = 
 pubblica (384 byte big-endian) e un nonce di 16 byte. Dal segreto comune si ricava con HKDF-SHA256 una chiave di 32
 byte; da chiave e trascrizione dello scambio un codice di 6 cifre che i due utenti confrontano a schermo (chi si
 mettesse in mezzo otterrebbe codici diversi sui due PC). Dopo il collegamento ogni richiesta tra server e' firmata
-con HMAC-SHA256 (metodo, percorso, ora, corpo): si accettano solo firme entro 120 s dall'ora attuale e mai la stessa
+con HMAC-SHA256 (metodo, percorso, ora, mittente, destinatario, corpo): si accettano solo firme entro 120 s dall'ora attuale e mai la stessa
 due volte. Gli ID dei dispositivi sono credenziali: verso l'altro PC si mandano solo come etichetta HMAC.
 Solo libreria standard, nessuno stato su disco.
 """
@@ -102,9 +102,12 @@ def sas(key, tr):
     return "%06d" % (int.from_bytes(d[:8], "big") % 10 ** 6)
 
 
-def sign(key, method, path, ts, body):
-    """Firma di una richiesta tra PC (intestazione X-Sig): HMAC-SHA256 in esadecimale."""
-    msg = ("%s\n%s\n%d\n" % (method, path, ts)).encode("utf-8") + bytes(body or b"")
+def sign(key, method, path, ts, body, sender, receiver):
+    """Firma di una richiesta tra PC (intestazione X-Sig): HMAC-SHA256 in esadecimale.
+    Mittente e destinatario sono nella firma: una richiesta A->B rimandata ad A non vale."""
+    if not isinstance(ts, int) or isinstance(ts, bool):
+        raise TypeError("ts deve essere un intero")
+    msg = ("%s\n%s\n%d\n%s\n%s\n" % (method, path, ts, sender, receiver)).encode("utf-8") + bytes(body or b"")
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
@@ -117,7 +120,8 @@ class SigCheck:
         self._seen = {}
         self._lock = threading.Lock()
 
-    def ok(self, key, method, path, ts, body, sig):
+    def ok(self, key, method, path, ts, body, sig, sender, receiver):
+        """sender = intestazione X-Peer, receiver = il nostro ID."""
         if not isinstance(ts, int) or isinstance(ts, bool) or not isinstance(sig, str):
             return False
         now = self._now()
@@ -128,7 +132,7 @@ class SigCheck:
         if abs(now - ts) > SIG_SKEW:
             return False
         try:
-            good = hmac.compare_digest(sign(key, method, path, ts, body), sig)
+            good = hmac.compare_digest(sign(key, method, path, ts, body, sender, receiver), sig)
         except (TypeError, ValueError):
             return False
         if not good:

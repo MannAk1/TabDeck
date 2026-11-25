@@ -136,25 +136,49 @@ class SigTest(unittest.TestCase):
         chk = peers.SigCheck(lambda: t[0])
         key, other = b"k" * 32, b"x" * 32
         body = b'{"a":1}'
-        s = peers.sign(key, "POST", "/peer/status", 1000, body)
+        P = "/peer/status"
+        s = peers.sign(key, "POST", P, 1000, body, ID_B, ID_A)
         self.assertRegex(s, r"^[0-9a-f]{64}$")
-        self.assertTrue(chk.ok(key, "POST", "/peer/status", 1000, body, s))
-        self.assertFalse(chk.ok(key, "POST", "/peer/status", 1000, body, s))   # replay
-        old = peers.sign(key, "POST", "/peer/status", 1000 - 121, body)
-        self.assertFalse(chk.ok(key, "POST", "/peer/status", 1000 - 121, body, old))
-        fut = peers.sign(key, "POST", "/peer/status", 1000 + 120, body)
-        self.assertTrue(chk.ok(key, "POST", "/peer/status", 1000 + 120, body, fut))
-        w = peers.sign(other, "POST", "/peer/status", 1000, b"x")
-        self.assertFalse(chk.ok(key, "POST", "/peer/status", 1000, b"x", w))
+        self.assertTrue(chk.ok(key, "POST", P, 1000, body, s, ID_B, ID_A))
+        self.assertFalse(chk.ok(key, "POST", P, 1000, body, s, ID_B, ID_A))   # replay
+        old = peers.sign(key, "POST", P, 1000 - 121, body, ID_B, ID_A)
+        self.assertFalse(chk.ok(key, "POST", P, 1000 - 121, body, old, ID_B, ID_A))
+        fut = peers.sign(key, "POST", P, 1000 + 120, body, ID_B, ID_A)
+        self.assertTrue(chk.ok(key, "POST", P, 1000 + 120, body, fut, ID_B, ID_A))
+        w = peers.sign(other, "POST", P, 1000, b"x", ID_B, ID_A)
+        self.assertFalse(chk.ok(key, "POST", P, 1000, b"x", w, ID_B, ID_A))
         # firma giusta ma corpo/percorso/metodo cambiati
-        s2 = peers.sign(key, "GET", "/peer/a", 1000, b"")
-        self.assertFalse(chk.ok(key, "GET", "/peer/b", 1000, b"", s2))
-        self.assertFalse(chk.ok(key, "POST", "/peer/a", 1000, b"", s2))
-        self.assertFalse(chk.ok(key, "GET", "/peer/a", 1000, b"", "zz"))
+        s2 = peers.sign(key, "GET", "/peer/a", 1000, b"", ID_B, ID_A)
+        self.assertFalse(chk.ok(key, "GET", "/peer/b", 1000, b"", s2, ID_B, ID_A))
+        self.assertFalse(chk.ok(key, "POST", "/peer/a", 1000, b"", s2, ID_B, ID_A))
+        self.assertFalse(chk.ok(key, "GET", "/peer/a", 1000, b"1", s2, ID_B, ID_A))
+        self.assertFalse(chk.ok(key, "GET", "/peer/a", 1000, b"", "zz", ID_B, ID_A))
         # dopo 121 s la cache si svuota, ma la vecchia firma fallisce comunque sullo scarto
         t[0] = 1121.0
-        self.assertFalse(chk.ok(key, "POST", "/peer/status", 1000, body, s))
+        self.assertFalse(chk.ok(key, "POST", P, 1000, body, s, ID_B, ID_A))
         self.assertNotIn(s, chk._seen)
+
+    def test_reflected_request_rejected(self):
+        key, body, P = b"k" * 32, b"{}", "/peer/status"
+        s = peers.sign(key, "POST", P, 1000, body, ID_A, ID_B)   # A -> B
+        # rimandata ad A (che non l'ha mai vista): chi la riceve controlla sender=X-Peer, receiver=se stesso
+        a_side = peers.SigCheck(lambda: 1000.0)
+        self.assertFalse(a_side.ok(key, "POST", P, 1000, body, s, ID_B, ID_A))
+        self.assertFalse(a_side.ok(key, "POST", P, 1000, body, s, ID_A, ID_A))
+        self.assertFalse(a_side.ok(key, "POST", P, 1000, body, s, ID_B, ID_B))
+        self.assertTrue(peers.SigCheck(lambda: 1000.0).ok(key, "POST", P, 1000, body, s, ID_A, ID_B))
+        self.assertNotEqual(s, peers.sign(key, "POST", P, 1000, body, ID_B, ID_A))
+
+    def test_sign_rejects_non_int_ts(self):
+        for ts in (1000.5, "1000", None, True):
+            with self.assertRaises(TypeError):
+                peers.sign(b"k" * 32, "GET", "/p", ts, b"", ID_A, ID_B)
+
+    def test_sign_message_matches_spec(self):
+        key = b"k" * 32
+        msg = b"\n".join([b"POST", b"/peer/x", b"1000", ID_A.encode(), ID_B.encode(), b"BODY"])
+        self.assertEqual(peers.sign(key, "POST", "/peer/x", 1000, b"BODY", ID_A, ID_B),
+                         hmac.new(key, msg, hashlib.sha256).hexdigest())
 
     def test_dev_tag_stable_and_keyed(self):
         d = "c" * 32
