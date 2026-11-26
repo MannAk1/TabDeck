@@ -135,7 +135,7 @@ class EmbedClientTest(unittest.TestCase):
         self.assertRegex(self.wait, r"!\(DEVICE \|\| SAVED\)\) \{\n\s*if \(EMBED\) \{ setTimeout\(goHome")
 
     def test_remote_frame_is_sandboxed(self):
-        self.assertIn('f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms")', self.js)
+        self.assertIn('f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-modals")', self.js)
         self.assertNotIn("allow-top-navigation", self.js)
         self.assertNotIn("allow-popups", self.js)
 

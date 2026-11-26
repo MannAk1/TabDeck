@@ -2036,7 +2036,7 @@ function showRemote(url, id, nm) {
   if (RM) { hideRemote(true); }
   f.id = "remote"; f.setAttribute("title", nm);
   /* niente navigazione della pagina di casa, niente finestre nuove: solo script, la sua origine e i moduli */
-  f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms");
+  f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-modals");
   RM = {f: f, o: o, id: id, nm: nm, t: Date.now()};   /* 10 s di tempo per caricare, poi conta dall'ultimo messaggio */
   f.addEventListener("load", function () { if (RM && RM.f === f) { RM.t = Date.now(); } }, false);
   try { if (document.activeElement && document.activeElement.blur) { document.activeElement.blur(); } } catch (e) {}
