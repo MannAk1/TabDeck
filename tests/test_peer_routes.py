@@ -285,7 +285,7 @@ class PeerRoutesTest(unittest.TestCase):
         self.assertTrue(tabdeck.DEVICES.is_approved(dev))
         self.assertEqual([d["name"] for d in tabdeck.DEVICES.approved()], ["iPad di Yuri"])
         t = tabdeck.TICKETS.consume(r["url"][len(prefix):], "127.0.0.1", UA)
-        self.assertEqual(t, {"dev": dev, "tab": "hd2", "local": {"fs": "off"}})
+        self.assertEqual(t, {"dev": dev, "tab": "hd2", "local": {"fs": "off"}, "peer": B_ID})   # chi l'ha chiesto
 
     def test_ticket_route_trust_off_pending(self):
         key = self.link()

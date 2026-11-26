@@ -3731,15 +3731,17 @@ def render_pair(host, token):
             .replace("__VERSION__", html.escape(VERSION)))
 
 
-def render_wait(token, state, code):
-    """Pagina per un dispositivo non ancora approvato (o rifiutato / richieste sospese)."""
+def render_wait(token, state, code, embed="", device=""):
+    """Pagina per un dispositivo non ancora approvato (o rifiutato / richieste sospese). embed: origine del PC di
+    casa che la mostra nel suo iframe (o ""); device: ID che la pagina manda in X-Device (nell'iframe niente cookie)."""
     with open(os.path.join(WEB_DIR, "wait.html"), encoding="utf-8") as f:
         page = f.read()
     msg = {"pending": "Approva questo dispositivo dalla finestra di TabDeck sul PC.<br>Controlla che il codice sia lo stesso.",
            "refused": "Richiesta rifiutata dal PC. Riprova tra qualche minuto.",
            "locked": "Troppe richieste rifiutate: nuove richieste sospese per un po'."}.get(state, "")
     return (page.replace("__CODE__", html.escape(code or "----")).replace("__MSG__", msg)
-            .replace("__STATE__", state).replace("__TOKEN__", token))
+            .replace("__STATE__", state).replace("__TOKEN__", token)
+            .replace("__EMBED__", js_json(embed or "")).replace("__DEVICE__", js_json(device or "")))
 
 
 def js_json(obj):
@@ -3772,11 +3774,12 @@ def pcs_list():
     return out
 
 
-_PEER_SLOTS_RE = re.compile(r"__(PCS|PCNAME|LOCALIN)__")
+_PEER_SLOTS_RE = re.compile(r"__(PCS|PCNAME|LOCALIN|EMBED|LOCALOK)__")
 
 
-def render_page(token, device="", localin=None):
-    """localin: opzioni del dispositivo (e scheda da aprire) arrivate con un biglietto da un altro PC, o None."""
+def render_page(token, device="", localin=None, embed=""):
+    """localin: opzioni del dispositivo (e scheda da aprire) arrivate con un biglietto da un altro PC, o None.
+    embed: origine del PC di casa quando la pagina va nel suo iframe (arrivo con ?e=1), altrimenti ""."""
     general, pops = render_general()
     icons = available_icons()
     strats, jump = [], []
@@ -3819,7 +3822,7 @@ def render_page(token, device="", localin=None):
             .replace("__TOKEN__", token))
     # per ultimi e in un solo passaggio: i nomi arrivati da un altro PC non vengono riletti come segnaposto
     slots = {"PCS": js_json(pcs_list()), "PCNAME": js_json(peers.safe_name(ME["name"]) if ME else ""),
-             "LOCALIN": js_json(localin)}
+             "LOCALIN": js_json(localin), "EMBED": js_json(embed or ""), "LOCALOK": js_json(LOCAL_OK)}
     return _PEER_SLOTS_RE.sub(lambda m: slots[m.group(1)], page)
 
 
@@ -3830,7 +3833,8 @@ def render_page(token, device="", localin=None):
 #      o cookie "td" (ricaricamenti); confronto a tempo costante. Senza token: 403 e basta.
 #   2. do_POST: solo percorsi in lista, corpo limitato (1 KB / 8 KB per il testo), poi ogni endpoint
 #      valida i suoi valori (liste ammesse, regex sugli id, intervalli numerici).
-#   3. _send: intestazioni anti-cache/sniffing/iframe/referrer su tutte le risposte.
+#   3. _send: intestazioni anti-cache/sniffing/iframe/referrer su tutte le risposte (iframe: solo l'arrivo con
+#      ?e=1 si lascia incorniciare, e solo dal PC collegato che ha chiesto il biglietto).
 #   4. log_message: niente token e niente testo digitato nei log.
 # Prestazioni: keep-alive (HTTP/1.1) per non aprire una connessione TCP a ogni tocco; risposte JSON
 # piccole; le richieste frequenti riuscite non vengono scritte nel log.
@@ -3841,18 +3845,24 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # keep-alive: niente nuova connessione TCP a ogni tocco
     timeout = 30                   # chiude le connessioni inattive
 
-    def _send(self, code, body, ctype="text/plain; charset=utf-8", headers=None):
+    def _send(self, code, body, ctype="text/plain; charset=utf-8", headers=None, frame=None):
+        """frame: origine (da PEERS) che puo' mostrare la risposta in un iframe -> CSP frame-ancestors al posto di
+        X-Frame-Options: DENY. None = nessuno."""
         data = body if isinstance(body, bytes) else body.encode("utf-8")
         hdrs = {"Cache-Control": "no-store"}
         if code >= 400:  # il corpo della richiesta potrebbe non essere stato letto: chiudi
             hdrs["Connection"] = "close"
             self.close_connection = True
         hdrs.update(headers or {})
+        if frame is not None:
+            csp = hdrs.get("Content-Security-Policy")
+            hdrs["Content-Security-Policy"] = (csp + "; " if csp else "") + "frame-ancestors " + frame
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        if frame is None:
+            self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")   # l'indirizzo della pagina non va mai ad altri siti (es. CDN di Discord)
         for k, v in hdrs.items():
             for one in (v if isinstance(v, list) else [v]):   # lista = piu' intestazioni uguali (Set-Cookie)
@@ -3917,12 +3927,15 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, render_page(self.server.token, dev or "", localin), "text/html; charset=utf-8",
                           {"Set-Cookie": cookies})
 
-    def _arrive(self, tk, saved=""):
+    def _arrive(self, tk, saved="", embed=False):
         """GET /?tk=: dispositivo mandato qui da un altro PC. Biglietto valido (una volta, stesso IP e famiglia) ->
         pagina (approvato) o pagina d'attesa col codice, e True; False (niente risposta) se il biglietto non vale.
         Ritorno a casa: se il browser ha gia' un ID approvato qui (cookie/X-Device, o saved = localStorage passato
         dalla pagina di rimbalzo) diverso da quello del biglietto, si resta quello e (via, ref) gli diventa alias.
-        La pagina d'attesa qui non riceve il token: chi arriva da un altro PC entra solo se approvato."""
+        La pagina d'attesa qui non riceve il token: chi arriva da un altro PC entra solo se approvato.
+        embed (?e=1, la pagina va nell'iframe del PC di casa): niente ritorno a casa e niente cookie; la risposta si
+        lascia incorniciare solo dall'origine del PC che ha chiesto il biglietto, presa da PEERS (mai dall'URL).
+        Biglietto senza PC collegato -> non vale."""
         store, tickets = DEVICES, TICKETS
         if store is None or tickets is None or not _TK_RE.match(tk):
             return False
@@ -3930,8 +3943,13 @@ class Handler(BaseHTTPRequestHandler):
         t = tickets.consume(tk, ip, ua)
         if t is None:
             return False
+        frame = None
+        if embed:
+            frame = peer_origin(PEERS, t.get("peer"))
+            if frame is None:
+                return False
         dev = t["dev"]
-        home = next((h for h in (self._dev_id(), saved) if h != dev and store.is_approved(h)), None)
+        home = None if embed else next((h for h in (self._dev_id(), saved) if h != dev and store.is_approved(h)), None)
         if home:
             _merge_home(store, home, dev)
             dev = home
@@ -3941,13 +3959,21 @@ class Handler(BaseHTTPRequestHandler):
         if store.is_approved(dev):
             st, dev = store.access(dev, ip, ua)
             if st == "ok":
-                self._send_page(dev, localin)
+                if embed:
+                    self._send(200, render_page(self.server.token, dev, localin, embed=frame),
+                               "text/html; charset=utf-8", frame=frame)
+                else:
+                    self._send_page(dev, localin)
                 return True
         else:      # mai access() qui: con l'approvazione spenta registrerebbe come approvato chi e' in attesa
             st = "pending" if store.code_of(dev) else ("locked" if store.locked_until > store.now() else "refused")
         code = store.code_of(dev) if st == "pending" else None
-        self._send(200 if st == "pending" else 403, render_wait("", st, code),
-                   "text/html; charset=utf-8", {"Set-Cookie": self._dev_cookie(dev)})
+        if embed:
+            self._send(200 if st == "pending" else 403, render_wait("", st, code, embed=frame, device=dev),
+                       "text/html; charset=utf-8", frame=frame)
+        else:
+            self._send(200 if st == "pending" else 403, render_wait("", st, code),
+                       "text/html; charset=utf-8", {"Set-Cookie": self._dev_cookie(dev)})
         return True
 
     def _switch(self, form, dev):
@@ -3990,6 +4016,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(), "image/png", {"Cache-Control": "public, max-age=86400"})
             except OSError:
                 return self._send(404, "404")
+        if u.path.startswith("/icon/") and u.path.endswith(".svg"):
+            # icone degli stratagemmi: file statici senza segreti, pubbliche (l'iframe di ?e=1 non ha cookie)
+            name = u.path[len("/icon/"):-len(".svg")]
+            path = os.path.join(ICON_DIR, name + ".svg")
+            if ICON_RE.match(name) and os.path.isfile(path):
+                with open(path, "rb") as f:
+                    return self._send(200, f.read(), "image/svg+xml", {
+                        "Cache-Control": "private, max-age=86400",
+                        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
+            return self._send(404, "404")
         if u.path == "/pair":   # abbinamento del telefono: niente token, ma SOLO da questo PC
             bound = self.server.server_address[0]
             if not pair_allowed(self.client_address[0], bound):
@@ -3997,12 +4033,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, render_pair(bound, self.server.token), "text/html; charset=utf-8")
         if u.path == "/" and "tk" in q:   # arrivo da un altro PC con un biglietto (niente token)
             tk = (q.get("tk") or [""])[0]
-            if _TK_RE.match(tk) and (q.get("h") or [""])[0] != "1":
+            if (q.get("e") or [""])[0] == "1":
+                # dentro l'iframe del PC di casa: niente rimbalzo (i cookie non arriverebbero comunque)
+                if self._arrive(tk, embed=True):
+                    return
+            elif _TK_RE.match(tk) and (q.get("h") or [""])[0] != "1":
                 # primo passaggio: navigazione da un altro sito, i cookie SameSite=Strict non arrivano. Una pagina
                 # minima (niente dati, niente token, biglietto NON usato) ricarica da qui con h=1: ora i cookie ci
                 # sono, e l'ID salvato nel browser va in d= (prova del ritorno a casa)
                 return self._send(200, BOUNCE_HTML % tk, "text/html; charset=utf-8")
-            if self._arrive(tk, (q.get("d") or [""])[0]):
+            elif self._arrive(tk, (q.get("d") or [""])[0]):
                 return
             # biglietto scaduto, gia' usato o d'altri: come un token sbagliato (un ID approvato entra lo stesso)
         if u.path == "/devstate" and DEVICES is not None:
@@ -4114,14 +4154,6 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as e:
                 self.log_message("ERRORE volume: %s", e)
                 return self._send(500, "errore audio")
-        if u.path.startswith("/icon/") and u.path.endswith(".svg"):
-            name = u.path[len("/icon/"):-len(".svg")]
-            path = os.path.join(ICON_DIR, name + ".svg")
-            if ICON_RE.match(name) and os.path.isfile(path):
-                with open(path, "rb") as f:
-                    return self._send(200, f.read(), "image/svg+xml", {
-                        "Cache-Control": "private, max-age=86400",
-                        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
         self._send(404, "404")
 
     def _yt(self, form):
@@ -4606,7 +4638,7 @@ class Handler(BaseHTTPRequestHandler):
             dev = store.pend_via(ip, ua, name, caller, ref)
         if known is None:
             _mark_fresh(dev)
-        tk = tickets.issue(dev, ip, devices.ua_name(ua), tab, local)
+        tk = tickets.issue(dev, ip, devices.ua_name(ua), tab, local, peer=caller)
         return self._peer_json(200, {"url": "http://%s:%d/?tk=%s" % (bound, PORT, tk)}, key, caller)
 
     def do_PUT(self):
@@ -4746,6 +4778,22 @@ def peer_net_ok(ip, my_ip=None):
     except ValueError:
         return False
     return str(a) == ip and a in net and a not in (net.network_address, net.broadcast_address)
+
+
+def peer_origin(store, peer_id):
+    """Origine "http://ip:porta" di un PC collegato, presa SOLO dalla voce salvata in PEERS (per l'iframe di ?e=1).
+    None se il PC non e' collegato o la voce non e' un indirizzo IP + porta validi."""
+    p = store.get(peer_id) if store is not None and peers.valid_id(peer_id) else None
+    if p is None:
+        return None
+    ip, port = p.get("ip"), p.get("port")
+    try:
+        ok = isinstance(ip, str) and ipaddress.ip_address(ip).version == 4
+    except ValueError:
+        ok = False
+    if not ok or isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        return None
+    return "http://%s:%d" % (ip, port)
 
 
 def clean_local(d):

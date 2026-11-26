@@ -33,6 +33,8 @@ var CD0 = __CD__, CD = {}, PEND = null, ARR = null, NA = [], USE = {};
    ha cookie suoi. Va in X-Device su ogni richiesta. */
 var DEVICE = "__DEVICE__", APPR = __APPR__;
 var PCS = __PCS__, PCNAME = __PCNAME__, LOCALIN = __LOCALIN__;
+/* EMBED: origine del PC di casa quando questa pagina e' dentro il suo iframe (arrivo con ?e=1), altrimenti "" */
+var EMBED = __EMBED__;
 (function () { var a = document.getElementById("apprst"); if (a) { a.textContent = APPR ? "Attiva" : "Disattivata"; } })();
 try { if (DEVICE) { localStorage.setItem("tdd", DEVICE); } else { DEVICE = localStorage.getItem("tdd") || ""; } } catch (e) {}
 var TOKEN = "__TOKEN__", LOADOUT = __LOADOUT__, SETTINGS = __SETTINGS__, ALWAYS = __ALWAYS__, HOLD_MS = __HOLD__, editMode = false, online = true, multiActive = false;
@@ -60,8 +62,7 @@ if (navigator.getBattery) {
 /* impostazioni di QUESTO dispositivo (non del PC): schermo intero.
    Salvate nel browser; se il browser non le conserva valgono i valori predefiniti. */
 var LOCAL = {fs: "on", kbpos: "left", kbtype: "std", kb: "on", mb: "right", fling: "on"},
-  LOCAL_OK = {fs: ["on", "off"], kbpos: ["left", "right", "top", "bottom"], kbtype: ["full", "std", "ess"], kb: ["on", "off"],
-              mb: ["right", "left", "top", "bottom"], fling: ["on", "off"]};
+  LOCAL_OK = __LOCALOK__;   /* valori ammessi: dal server (LOCAL_OK in tabdeck.py, le stesse regole di clean_local) */
 (function () {
   for (var k in LOCAL) {
     var v = null;

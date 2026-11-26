@@ -25,7 +25,8 @@ class TicketTest(unittest.TestCase):
     def test_ticket_single_use(self):
         k = self.issue()
         self.assertRegex(k, r"^[0-9a-f]{32}$")
-        self.assertEqual(self.tk.consume(k, IP, UA_IPHONE17), {"dev": DEV, "tab": "audio", "local": {"vol": 3}})
+        self.assertEqual(self.tk.consume(k, IP, UA_IPHONE17),
+                         {"dev": DEV, "tab": "audio", "local": {"vol": 3}, "peer": None})
         self.assertIsNone(self.tk.consume(k, IP, UA_IPHONE17))
 
     def test_ticket_expires_30s(self):
@@ -67,6 +68,11 @@ class TicketTest(unittest.TestCase):
         k = self.tk.issue(DEV, IP, "iPhone", "audio", loc)
         loc["vol"] = 99
         self.assertEqual(self.tk.consume(k, IP, UA_IPHONE17)["local"], {"vol": 3})
+
+    def test_ticket_records_peer(self):
+        peer = "e" * 32
+        k = self.tk.issue(DEV, IP, "iPhone", None, {}, peer=peer)
+        self.assertEqual(self.tk.consume(k, IP, UA_IPHONE17)["peer"], peer)
 
     def test_bad_dev_id_rejected(self):
         with self.assertRaises(ValueError):

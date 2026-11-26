@@ -1,4 +1,5 @@
 import http.client
+import io
 import json
 import os
 import re
@@ -87,6 +88,7 @@ class SwitchTest(unittest.TestCase):
         r = c.getresponse()
         data = r.read().decode("utf-8", "replace")
         cookies = r.msg.get_all("Set-Cookie") or []
+        self.last_headers = r.msg
         c.close()
         return r.status, data, cookies
 
@@ -509,6 +511,137 @@ class SwitchTest(unittest.TestCase):
         tabdeck.ME = tabdeck.PEERS = None
         page = tabdeck.render_page(TOKEN, "")
         self.assertIn("PCS = [], PCNAME = \"\", LOCALIN = null;", page)
+
+    # --- Addendum A: arrivo dentro l'iframe del PC di casa (?e=1) ---
+    ORIGIN = "http://127.0.0.1:9999"
+
+    def assert_framed(self, cookies, origin=ORIGIN):
+        self.assertEqual(self.last_headers.get("Content-Security-Policy"), "frame-ancestors " + origin)
+        self.assertIsNone(self.last_headers.get("X-Frame-Options"))
+        self.assertEqual(cookies, [])
+
+    def assert_deny(self):
+        self.assertEqual(self.last_headers.get("X-Frame-Options"), "DENY")
+        self.assertNotIn("frame-ancestors", self.last_headers.get("Content-Security-Policy") or "")
+
+    def test_embed_arrival_no_bounce_no_cookie_frame_ancestors(self):
+        key = self.link()
+        tabdeck.PEERS.set_trust(B_ID, True)
+        tk = self.b_ticket(key)
+        st, page, cookies = self.req("GET", "/?tk=%s&e=1" % tk)
+        self.assertEqual(st, 200)
+        self.assertNotIn("&h=1", page)                                    # niente rimbalzo
+        self.assert_framed(cookies)
+        dev = self.store.find_via(B_ID, REF)
+        self.assertTrue(self.store.is_approved(dev))
+        self.assertEqual(self.js_global(page, "EMBED"), self.ORIGIN)
+        self.assertEqual(json.loads(re.search(r"\bLOCAL_OK = (\{.*?\});", page).group(1)),
+                         {k: list(v) for k, v in tabdeck.LOCAL_OK.items()})
+        self.assertIn('var DEVICE = "%s"' % dev, page)                    # il frame si autentica con le intestazioni
+        self.assertIn('var TOKEN = "%s"' % TOKEN, page)
+        self.assertEqual(self.js_global(page, "LOCALIN"), {"fs": "off", "tab": "hd2"})
+
+    def test_embed_arrival_pending_wait_page_framed(self):
+        key = self.link()                                                  # fiducia spenta
+        tk = self.b_ticket(key)
+        pend = self.store.pending()[0]
+        st, page, cookies = self.req("GET", "/?tk=%s&e=1" % tk)
+        self.assertEqual(st, 200)
+        self.assert_framed(cookies)
+        self.assertIn('class="pending"', page)
+        self.assertIn(pend["code"], page)
+        self.assertIn('DEVICE = "%s"' % pend["id"], page)
+        self.assertIn('EMBED = "%s"' % self.ORIGIN, page)
+        self.assertIn("reloadPage()", page)
+        self.assertNotIn("location.reload(); return;", page)
+        self.assertNotIn(TOKEN, page)
+        self.assertFalse(self.store.is_approved(pend["id"]))
+        # il frame chiede lo stato con X-Device (niente cookie)
+        st, data, _c = self.req("GET", "/devstate", {"X-Device": pend["id"]})
+        self.assertEqual(json.loads(data), {"state": "pending", "code": pend["code"]})
+
+    def test_plain_wait_page_not_embedded(self):
+        page = tabdeck.render_wait(TOKEN, "pending", "1234")
+        self.assertIn('EMBED = "", DEVICE = ""', page)
+        self.assertIn('if (EMBED) { parent.postMessage({td: "reload"}, EMBED); }', page)
+        page = tabdeck.render_wait("", "pending", "1234", embed="http://1.2.3.4:5", device="</script>")
+        self.assertIn('DEVICE = "\\u003c/script\\u003e"', page)
+
+    def test_embed_ticket_from_unlinked_peer_rejected(self):
+        dev = self.store.admit_via("127.0.0.1", UA, "iPhone", B_ID, REF)
+        fam = devices.ua_name(UA)
+        for peer in (C_ID, None, "zz"):                                    # mai collegato / biglietto vecchio
+            tk = tabdeck.TICKETS.issue(dev, "127.0.0.1", fam, None, {}, peer=peer)
+            st, page, cookies = self.req("GET", "/?tk=%s&e=1" % tk)
+            self.assertEqual(st, 403, peer)
+            self.assertIn("localStorage", page)                           # recover.html
+            self.assert_deny()
+            self.assertIsNone(self.cookie(cookies, "tdd"))
+        tk = tabdeck.TICKETS.issue(dev, "127.0.0.1", fam, None, {}, peer=None)
+        self.assertEqual(self.req("GET", "/?h=1&tk=" + tk)[0], 200)        # senza e=1 vale ancora
+
+    def test_non_embed_responses_keep_xfo_deny(self):
+        dev = self.approved_dev()
+        self.req("GET", "/", {"X-Token": TOKEN, "X-Device": dev})
+        self.assert_deny()
+        page = tabdeck.render_page(TOKEN, dev)
+        self.assertIn('var EMBED = "";', page)
+        key = self.link()
+        tabdeck.PEERS.set_trust(B_ID, True)
+        tk = self.b_ticket(key)
+        st, page, _c = self.req("GET", "/?tk=" + tk)                       # rimbalzo
+        self.assertIn('location.replace("/?tk=%s&h=1"' % tk, page)
+        self.assert_deny()
+        st, page, cookies = self.req("GET", "/?tk=%s&h=1" % tk)
+        self.assertEqual(st, 200)
+        self.assert_deny()
+        self.assertIsNotNone(self.cookie(cookies, "td"))
+        self.assertEqual(self.js_global(page, "EMBED"), "")
+
+    def test_embed_origin_from_peer_store_not_url(self):
+        key = self.link(ip="127.0.0.1", port=8123)
+        tabdeck.PEERS.set_trust(B_ID, True)
+        tk = self.b_ticket(key)
+        st, page, cookies = self.req("GET", "/?tk=%s&e=1&o=http://evil.example&origin=http://evil.example"
+                                     "&frame=http://evil.example&h=1" % tk)
+        self.assertEqual(st, 200)
+        self.assert_framed(cookies, "http://127.0.0.1:8123")
+        self.assertEqual(self.js_global(page, "EMBED"), "http://127.0.0.1:8123")
+        self.assertNotIn("evil", page)
+
+    def test_embed_ticket_single_use(self):
+        key = self.link()
+        tabdeck.PEERS.set_trust(B_ID, True)
+        tk = self.b_ticket(key)
+        self.assertEqual(self.req("GET", "/?tk=%s&e=1" % tk)[0], 200)
+        st, page, cookies = self.req("GET", "/?tk=%s&e=1" % tk)
+        self.assertEqual(st, 403)
+        self.assertIn("localStorage", page)
+        self.assert_deny()
+
+    def test_icon_svg_public(self):
+        st, data, _c = self.req("GET", "/icon/b_dog.svg")                  # niente token, niente dispositivo
+        self.assertEqual(st, 200)
+        self.assertIn("<svg", data)
+        self.assertEqual(self.last_headers.get("Content-Type"), "image/svg+xml")
+        for bad in ("/icon/nope.svg", "/icon/..%2Fx.svg", "/icon/B_DOG.svg", "/icon/a/b.svg"):
+            self.assertEqual(self.req("GET", bad)[0], 404, bad)
+        self.assertEqual(self.req("GET", "/windows")[0], 403)               # il resto vuole ancora il token
+
+    def test_send_frame_appends_to_own_csp(self):
+        sent = []
+        h = tabdeck.Handler.__new__(tabdeck.Handler)
+        h.send_response = lambda code: None
+        h.send_header = lambda k, v: sent.append((k, v))
+        h.end_headers = lambda: None
+        h.wfile = io.BytesIO()
+        h._send(200, "x", headers={"Content-Security-Policy": "default-src 'none'"}, frame=self.ORIGIN)
+        self.assertIn(("Content-Security-Policy", "default-src 'none'; frame-ancestors " + self.ORIGIN), sent)
+        self.assertNotIn("X-Frame-Options", [k for k, _v in sent])
+        self.assertEqual([k for k, _v in sent].count("Content-Security-Policy"), 1)
+        sent[:] = []
+        h._send(200, "x")
+        self.assertIn(("X-Frame-Options", "DENY"), sent)
 
 
 class DeviceAliasTest(unittest.TestCase):

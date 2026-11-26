@@ -750,27 +750,29 @@ class Tickets:
     def __init__(self, now=time.time):
         self.now = now
         self._lock = threading.RLock()
-        self._t = {}               # biglietto -> {dev, ip, family, tab, local, t}
+        self._t = {}               # biglietto -> {dev, ip, family, tab, local, peer, t}
 
     def _purge(self, t):
         for k in [k for k, v in self._t.items() if t - v["t"] > TICKET_TTL]:
             del self._t[k]
 
-    def issue(self, dev_id, ip, family, tab, local):
+    def issue(self, dev_id, ip, family, tab, local, peer=None):
+        """peer: ID del PC collegato che ha chiesto il biglietto (None = nessuno: non vale dentro un iframe)."""
         if not valid_id(dev_id):
             raise ValueError("ID dispositivo non valido")
         with self._lock:
             t = self.now()
             self._purge(t)
             tk = secrets.token_hex(16)
-            self._t[tk] = {"dev": dev_id, "ip": ip, "family": family, "tab": tab, "local": dict(local or {}), "t": t}
+            self._t[tk] = {"dev": dev_id, "ip": ip, "family": family, "tab": tab, "local": dict(local or {}),
+                           "peer": peer, "t": t}
             return tk
 
     def consume(self, tk, ip, ua):
-        """-> {dev, tab, local} o None. Il biglietto e' bruciato comunque, anche se IP o famiglia non tornano."""
+        """-> {dev, tab, local, peer} o None. Il biglietto e' bruciato comunque, anche se IP o famiglia non tornano."""
         with self._lock:
             self._purge(self.now())
             v = self._t.pop(tk, None) if isinstance(tk, str) else None
             if v is None or v["ip"] != ip or v["family"] != ua_name(ua):
                 return None
-            return {"dev": v["dev"], "tab": v["tab"], "local": v["local"]}
+            return {"dev": v["dev"], "tab": v["tab"], "local": v["local"], "peer": v["peer"]}
