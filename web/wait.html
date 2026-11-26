@@ -11,11 +11,14 @@ h1{font-size:18px;font-weight:600;margin:0 0 18px;color:#9aa4b2;letter-spacing:.
 .code{font-size:64px;font-weight:700;letter-spacing:.18em;margin:0 0 18px;color:#ffd166}
 p{font-size:16px;line-height:1.45;margin:0;color:#c9d0da}
 .locked .code,.refused .code{color:#ef476f;font-size:40px}
+#back{display:none;margin:26px auto 0;padding:12px 22px;font:inherit;font-size:16px;color:#e6e9ee;background:#1b222b;
+ border:1px solid #3a4452;border-radius:8px}
 </style></head>
 <body class="__STATE__"><div class="box">
 <h1>TabDeck</h1>
 <div class="code" id="code">__CODE__</div>
 <p>__MSG__</p>
+<button id="back" type="button">Torna indietro</button>
 </div>
 <script>
 (function () {
@@ -31,11 +34,20 @@ p{font-size:16px;line-height:1.45;margin:0;color:#c9d0da}
   try { SAVED = localStorage.getItem("tdd") || ""; } catch (e) {}
   /* nell'iframe: "sono vivo" ogni 3 s finche' questo PC risponde (il PC di casa toglie l'iframe dopo 10 s di silenzio) */
   var lastOk = Date.now();
+  /* nell'iframe: si torna alla pagina di casa col bottone (anche mentre si aspetta l'approvazione) o, se rifiutato,
+     da soli dopo 6 s (il tempo di leggere) */
+  function goHome() { parent.postMessage({td: "home"}, EMBED); }
   if (EMBED) {
     var aliveTick = function () { if (Date.now() - lastOk < 8000) { parent.postMessage({td: "alive"}, EMBED); } };
     aliveTick(); setInterval(aliveTick, 3000);
+    var back = document.getElementById("back");
+    back.style.display = "block";
+    back.addEventListener("click", goHome, false);
   }
-  if (STATE !== "pending" && !(DEVICE || SAVED)) { setTimeout(reloadPage, 60000); return; }
+  if (STATE !== "pending" && !(DEVICE || SAVED)) {
+    if (EMBED) { setTimeout(goHome, 6000); } else { setTimeout(reloadPage, 60000); }
+    return;
+  }
   function poll() {
     var x = new XMLHttpRequest();
     x.open("GET", "/devstate?_=" + Date.now(), true);
@@ -48,9 +60,7 @@ p{font-size:16px;line-height:1.45;margin:0;color:#c9d0da}
       try { s = JSON.parse(x.responseText); } catch (e) {}
       if (s) { lastOk = Date.now(); }
       if (s && s.state === "ok") { reloadPage(); return; }
-      if (s && s.state !== "pending" && EMBED) {   /* rifiutato: si legge, poi si torna alla pagina di casa */
-        setTimeout(function () { parent.postMessage({td: "home"}, EMBED); }, 6000); return;
-      }
+      if (s && s.state !== "pending" && EMBED) { setTimeout(goHome, 6000); return; }   /* rifiutato: si torna a casa */
       if (s && s.state !== "pending") { setTimeout(reloadPage, 60000); return; }   /* rifiutato: niente raffiche */
       if (s && s.code) { document.getElementById("code").textContent = s.code; }
       setTimeout(poll, 2000);

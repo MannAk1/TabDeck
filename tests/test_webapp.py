@@ -126,6 +126,26 @@ class EmbedClientTest(unittest.TestCase):
         self.assertIn('if (STATE !== "pending" && !(DEVICE || SAVED))', self.wait)
         self.assertRegex(self.wait, r"parent\.postMessage\(\{td: \"alive\"\}, EMBED\)")
 
+    def test_wait_page_has_way_home_when_framed(self):
+        self.assertRegex(self.wait, r"parent\.postMessage\(\{td: \"home\"\}, EMBED\)")
+        self.assertIn('id="back"', self.wait)
+        self.assertIn('back.addEventListener("click", goHome', self.wait)
+        self.assertNotIn("onclick", self.wait)
+        # rifiutato senza DEVICE (niente poll): a casa anche cosi'
+        self.assertRegex(self.wait, r"!\(DEVICE \|\| SAVED\)\) \{\n\s*if \(EMBED\) \{ setTimeout\(goHome")
+
+    def test_remote_frame_is_sandboxed(self):
+        self.assertIn('f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms")', self.js)
+        self.assertNotIn("allow-top-navigation", self.js)
+        self.assertNotIn("allow-popups", self.js)
+
+    def test_icon_keeps_data_ai_until_loaded(self):
+        m = re.search(r"function loadIcons\(root\) \{.*?\n\}", self.js, re.S)
+        self.assertNotIn("removeAttribute", m.group(0))
+        self.assertIn("_ai", m.group(0))
+        m = re.search(r"function iconDone\(im, u\) \{.*?\n\}", self.js, re.S)
+        self.assertIn('im.removeAttribute("data-ai")', m.group(0))
+
 
 if __name__ == "__main__":
     unittest.main()

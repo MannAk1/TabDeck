@@ -161,7 +161,7 @@ function imgSet(img, u) {
 }
 function loadImg(img, path) {
   var keep = path.indexOf("/appicon/") === 0, x = new XMLHttpRequest();
-  if (keep && IMGC[path]) { img.src = IMGC[path]; return; }
+  if (keep && IMGC[path]) { iconDone(img, IMGC[path]); return; }
   if (keep && IMGW[path]) { IMGW[path].push(img); return; }
   if (keep) { IMGW[path] = [img]; }
   x.onreadystatechange = function () {
@@ -173,7 +173,7 @@ function loadImg(img, path) {
     }
     w = IMGW[path] || []; delete IMGW[path];
     if (u) { IMGC[path] = u; }
-    w.forEach(function (im) { if (u) { im.src = u; } else { imgFail(im); } });
+    w.forEach(function (im) { iconDone(im, u); });
   };
   try {
     x.open("GET", path, true);
@@ -181,14 +181,19 @@ function loadImg(img, path) {
     x.setRequestHeader("X-Token", TOKEN); if (DEVICE) { x.setRequestHeader("X-Device", DEVICE); }
     x.timeout = 8000;
     x.send();
-  } catch (e) { x.onreadystatechange = null; delete IMGW[path]; imgFail(img); }
+  } catch (e) { x.onreadystatechange = null; delete IMGW[path]; if (keep) { iconDone(img, ""); } else { imgFail(img); } }
+}
+/* data-ai resta finche' l'icona non e' arrivata: un innerHTML copiato a meta' (GRP_HTML) la ricarica ancora */
+function iconDone(im, u) {
+  im.removeAttribute("data-ai");
+  if (u) { im.src = u; } else { imgFail(im); }
 }
 function loadIcons(root) {
   var ims = root.tagName === "IMG" ? [root] : root.querySelectorAll ? root.querySelectorAll("img[data-ai]") : [], i, k;
   for (i = 0; i < ims.length; i++) {
     k = ims[i].getAttribute("data-ai");
-    if (k === null) { continue; }
-    ims[i].removeAttribute("data-ai");
+    if (k === null || ims[i]._ai) { continue; }   /* gia' in arrivo */
+    ims[i]._ai = 1;
     loadImg(ims[i], "/appicon/" + encodeURIComponent(k) + ".png");
   }
 }
@@ -2005,8 +2010,8 @@ function pcSwitch(id, nm, tab, local) {
   pcBusy = true; pcClose(); status("", nm);
   function fail(n) {
     pcBusy = false;
-    if (RM && RM.id === id) { hideRemote(); }   /* il PC nell'iframe non da' un biglietto nuovo: si torna qui */
-    else if (RM) { RM.f.contentWindow.postMessage({td: "err", name: n}, RM.o); }   /* resta l'altro PC: lo dice lui */
+    if (RM && RM.id !== id) { RM.f.contentWindow.postMessage({td: "err", name: n}, RM.o); return; }   /* resta l'altro PC: lo dice lui */
+    if (RM) { hideRemote(); }   /* il PC nell'iframe non da' un biglietto nuovo: si torna qui */
     status("err", n + " non risponde");
   }
   post("/switch", "to=" + encodeURIComponent(id) + "&tab=" + encodeURIComponent(tab || curTab) +
@@ -2030,6 +2035,8 @@ function showRemote(url, id, nm) {
   var f = document.createElement("iframe"), o = remoteOrigin(url);
   if (RM) { hideRemote(true); }
   f.id = "remote"; f.setAttribute("title", nm);
+  /* niente navigazione della pagina di casa, niente finestre nuove: solo script, la sua origine e i moduli */
+  f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms");
   RM = {f: f, o: o, id: id, nm: nm, t: Date.now()};   /* 10 s di tempo per caricare, poi conta dall'ultimo messaggio */
   f.addEventListener("load", function () { if (RM && RM.f === f) { RM.t = Date.now(); } }, false);
   try { if (document.activeElement && document.activeElement.blur) { document.activeElement.blur(); } } catch (e) {}
