@@ -2032,23 +2032,42 @@ function remoteOrigin(u) {
   return sc + "://" + h;
 }
 function showRemote(url, id, nm) {
-  var f = document.createElement("iframe"), o = remoteOrigin(url);
-  if (RM) { hideRemote(true); }
-  f.id = "remote"; f.setAttribute("title", nm);
+  var f = document.createElement("iframe"), o = remoteOrigin(url), prev = RM ? RM.f : null;
+  if (RM && RM.old) { rmDrop(RM.old); }
+  rmDrop(rmLeaving); rmLeaving = null;
+  f.id = "remote"; f.className = "rmwait"; f.setAttribute("title", nm);
   /* niente navigazione della pagina di casa, niente finestre nuove: solo script, la sua origine e i moduli */
   f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-modals");
-  RM = {f: f, o: o, id: id, nm: nm, t: Date.now()};   /* 10 s di tempo per caricare, poi conta dall'ultimo messaggio */
-  f.addEventListener("load", function () { if (RM && RM.f === f) { RM.t = Date.now(); } }, false);
+  RM = {f: f, o: o, id: id, nm: nm, t: Date.now(), old: prev};   /* 10 s di tempo per caricare, poi conta dall'ultimo messaggio */
+  /* resta invisibile (sotto si vede ancora la pagina di prima) finche' non e' disegnato: niente lampo della pagina vuota */
+  f.addEventListener("load", function () {
+    if (!RM || RM.f !== f) { return; }
+    RM.t = Date.now();
+    setTimeout(function () {
+      if (!RM || RM.f !== f) { return; }
+      f.className = "";
+      var o2 = RM.old; RM.old = null;
+      if (o2) { setTimeout(function () { rmDrop(o2); }, 200); }
+    }, 120);
+  }, false);
   try { if (document.activeElement && document.activeElement.blur) { document.activeElement.blur(); } } catch (e) {}
   pcClose(); fanClose();
   f.src = url;
   document.body.appendChild(f);
 }
-function hideRemote(swap) {
+var rmLeaving = null;   /* iframe che sta sparendo (ritorno a casa) */
+function rmDrop(f) { if (f && f.parentNode) { f.parentNode.removeChild(f); } }
+/* soft: ritorno a casa voluto, la pagina di qui si aggiorna sotto e l'iframe sfuma dopo che e' stata ridisegnata */
+function hideRemote(soft) {
   if (!RM) { return; }
-  var f = RM.f; RM = null;
-  if (f.parentNode) { f.parentNode.removeChild(f); }
-  if (!swap && curTab === "grid") { ping(); }
+  var f = RM.f; rmDrop(RM.old); RM = null;
+  if (curTab === "grid") { ping(); }
+  if (!soft) { rmDrop(f); return; }
+  rmDrop(rmLeaving); rmLeaving = f; f.style.pointerEvents = "none";
+  setTimeout(function () {
+    f.className = "rmgone";
+    setTimeout(function () { rmDrop(f); if (rmLeaving === f) { rmLeaving = null; } }, 200);
+  }, 150);
 }
 function pcGo(id, nm) {   /* tocco su un PC dell'elenco */
   if (!EMBED) { pcSwitch(id, nm); return; }
@@ -2067,7 +2086,7 @@ if (!EMBED) {
       pc = d.td === "home" ? PCS[0] : typeof d.to === "string" ? pcById(d.to) : null;
       if (!pc) { return; }
       if (pc.me) {   /* a casa: via l'iframe, opzioni e scheda di la' valgono qui */
-        hideRemote(); applyLocal(d.local); applyTab(tab); status("ok", "connesso");
+        applyLocal(d.local); applyTab(tab); status("ok", "connesso"); hideRemote(true);
         if (LOCAL.fs === "off") { fsSet("off"); }
         return;
       }

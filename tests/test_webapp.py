@@ -122,6 +122,12 @@ class EmbedClientTest(unittest.TestCase):
     def test_remote_frame_style(self):
         self.assertIn("#remote{", self.css)
 
+    def test_remote_frame_switch_is_seamless(self):
+        # the new frame stays hidden until drawn; going home fades it out after this page has updated
+        self.assertIn("#remote.rmwait,#remote.rmgone{opacity:0;pointer-events:none}", self.css)
+        self.assertIn('f.className = "rmwait"', self.js)
+        self.assertIn('status("ok", "connesso"); hideRemote(true);', self.js)
+
     def test_wait_page_refused_branch_matches_poll(self):
         self.assertIn('if (STATE !== "pending" && !(DEVICE || SAVED))', self.wait)
         self.assertRegex(self.wait, r"parent\.postMessage\(\{td: \"alive\"\}, EMBED\)")

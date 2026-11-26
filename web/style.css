@@ -817,7 +817,9 @@ body.setopen .pane,body.setopen #bar{visibility:hidden}
  background:var(--bg);box-shadow:0 0 0 100vmax var(--bg);
  left:env(safe-area-inset-left);top:env(safe-area-inset-top);
  width:calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right));
- height:calc(100% - env(safe-area-inset-top) - env(safe-area-inset-bottom))}
+ height:calc(100% - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+ transition:opacity .15s}
+#remote.rmwait,#remote.rmgone{opacity:0;pointer-events:none}
 img:not([src]){visibility:hidden}   /* icona dell'app ancora in arrivo (data-ai) */
 .pcr{display:flex;align-items:center;gap:12px;padding:0 12px;height:48px;color:var(--text);font-size:16px}
 .pcr.off{color:var(--dim)}
