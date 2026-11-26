@@ -1,3 +1,5 @@
+:root{--sa-top:env(safe-area-inset-top);--sa-right:env(safe-area-inset-right);--sa-bottom:env(safe-area-inset-bottom);--sa-left:env(safe-area-inset-left)}
+/* zone sicure dell'iPhone: dentro l'iframe dell'altro PC le imposta app.js con i valori della pagina di casa */
 /* =====================================================================================
    TabDeck - stile della pagina. Colori solo tramite variabili (:root e temi body.th-*).
 
@@ -625,12 +627,12 @@ body.setopen .pane,body.setopen #bar{visibility:hidden}
  /* niente zoom/pagina che si sposta con due dita o "rimbalza" (iPhone): i gesti restano a TabDeck */
  html,body{overscroll-behavior:none;touch-action:pan-x pan-y}
  body{position:fixed;left:0;top:0;right:0;bottom:0}
- #bar{flex:0 0 calc(56px + env(safe-area-inset-bottom));padding:0 10px env(safe-area-inset-bottom);gap:8px}
+ #bar{flex:0 0 calc(56px + var(--sa-bottom));padding:0 10px var(--sa-bottom);gap:8px}
  #logo,#clock,#batt,#sp{display:none}
  #st{flex:1;min-width:0;max-width:none}
  #nav{height:42px;padding:0 16px 0 10px;font-size:14px;letter-spacing:.08em}
  #gear,#fs{width:46px;height:42px}
- .pane{padding-top:env(safe-area-inset-top)}
+ .pane{padding-top:var(--sa-top)}
  /* Generale: 3 riquadri per riga, si scorre in verticale */
  #grid.show{display:block;overflow-y:auto;-webkit-overflow-scrolling:touch}
  #secs{gap:14px}
@@ -699,7 +701,7 @@ body.setopen .pane,body.setopen #bar{visibility:hidden}
  #fixed .s img{width:38px;height:38px}
  .gl{grid-template-columns:repeat(auto-fill,minmax(78px,1fr))}
  /* menu, finestre a comparsa, impostazioni: a tutto schermo */
- .gbox{width:100vw;max-width:100vw;max-height:100%;box-sizing:border-box;padding:calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom))}
+ .gbox{width:100vw;max-width:100vw;max-height:100%;box-sizing:border-box;padding:calc(12px + var(--sa-top)) 12px calc(12px + var(--sa-bottom))}
  .ngrid{grid-template-columns:1fr 1fr;gap:8px}
  .nt{height:86px;gap:10px;padding:0 10px}
  .nt svg{width:32px;height:32px}
@@ -707,11 +709,11 @@ body.setopen .pane,body.setopen #bar{visibility:hidden}
  .ggrid,#pop_altre .ggrid{grid-template-columns:repeat(3,1fr)}
  #pop_altre .gbox{width:100vw;max-width:100vw;max-height:100%}
  #set #setbox{width:100vw;max-width:100vw;height:100%;max-height:100%;box-sizing:border-box;flex-direction:column;gap:10px;
-  padding:calc(10px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom))}
+  padding:calc(10px + var(--sa-top)) 10px calc(10px + var(--sa-bottom))}
  #settabs{order:-1;flex:0 0 auto;flex-direction:row;flex-wrap:wrap;gap:6px}
  .stab{flex:1 1 22%;justify-content:center;height:40px;padding:0 4px;font-size:12px;letter-spacing:.04em}
  #settabs #setclose{margin:0;flex:1 1 22%;height:40px;line-height:40px;padding:0}
- #kedit{left:10px;right:10px;top:calc(64px + env(safe-area-inset-top))}
+ #kedit{left:10px;right:10px;top:calc(64px + var(--sa-top))}
  .fi{flex:0 0 calc((100% - 24px) / 4);width:auto}
  .fa{height:48px;padding:0 14px;font-size:13px}
 }
@@ -719,11 +721,11 @@ body.setopen .pane,body.setopen #bar{visibility:hidden}
  /* niente zoom/pagina che si sposta con due dita o "rimbalza" (iPhone): i gesti restano a TabDeck */
  html,body{overscroll-behavior:none;touch-action:pan-x pan-y}
  body{position:fixed;left:0;top:0;right:0;bottom:0}
- #bar{flex:0 0 42px;gap:8px;padding:0 calc(10px + env(safe-area-inset-right)) 0 calc(10px + env(safe-area-inset-left))}
+ #bar{flex:0 0 42px;gap:8px;padding:0 calc(10px + var(--sa-right)) 0 calc(10px + var(--sa-left))}
  #logo,#batt{display:none}
  #nav{height:32px;font-size:13px}
  #gear,#fs{height:30px}
- .pane{padding-left:env(safe-area-inset-left);padding-right:env(safe-area-inset-right)}
+ .pane{padding-left:var(--sa-left);padding-right:var(--sa-right)}
  #grid,#mix,#dc,#pad,#mon{padding-top:6px;padding-bottom:6px}
  .sh{font-size:10px}
  .b{padding:3px}
@@ -771,7 +773,7 @@ body.setopen .pane,body.setopen #bar{visibility:hidden}
  .gl{grid-template-columns:repeat(auto-fill,minmax(64px,1fr))}
  .gbox{max-height:100%;box-sizing:border-box}
  .nt{height:64px}
- #set #setbox{height:100%;max-height:100%;box-sizing:border-box;padding:8px calc(8px + env(safe-area-inset-right)) 8px calc(8px + env(safe-area-inset-left))}
+ #set #setbox{height:100%;max-height:100%;box-sizing:border-box;padding:8px calc(8px + var(--sa-right)) 8px calc(8px + var(--sa-left))}
  #settabs{flex:0 0 150px;gap:4px}
  .stab{flex:0 0 38px;font-size:12px;padding:0 10px}
  #settabs #setclose{flex:0 0 38px;height:38px;line-height:38px}
@@ -811,13 +813,10 @@ body.setopen .pane,body.setopen #bar{visibility:hidden}
 #pcpop{position:fixed;right:8px;bottom:60px;z-index:14;display:none;min-width:200px;max-width:80vw;padding:6px;background:var(--panel);border:1px solid var(--amber)}
 #pcpop.show{display:block}
 /* l'altro PC dentro questa pagina: iframe sopra tutto (anche stato ed elenchi), la pagina di casa resta viva sotto.
-   Su iPhone l'iframe sta dentro le zone sicure (notch, barra home): dentro un iframe env(safe-area-*) vale 0.
+   Copre tutto lo schermo: le zone sicure dell'iPhone (notch, barra home) gliele passa questa pagina (--sa-*).
    L'ombra larga copre la pagina di casa attorno. */
 #remote{position:fixed;left:0;top:0;width:100%;height:100%;border:0;margin:0;padding:0;z-index:1000;display:block;
  background:var(--bg);box-shadow:0 0 0 100vmax var(--bg);
- left:env(safe-area-inset-left);top:env(safe-area-inset-top);
- width:calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right));
- height:calc(100% - env(safe-area-inset-top) - env(safe-area-inset-bottom));
  transition:opacity .15s}
 #remote.rmwait,#remote.rmgone{opacity:0;pointer-events:none}
 img:not([src]){visibility:hidden}   /* icona dell'app ancora in arrivo (data-ai) */
@@ -850,11 +849,11 @@ img:not([src]){visibility:hidden}   /* icona dell'app ancora in arrivo (data-ai)
 
 /* iPhone (viewport-fit=cover): fascia finestre fuori da notch e barra di stato */
 @media (max-width:600px){
- #wband{padding-top:calc(3px + env(safe-area-inset-top))}
+ #wband{padding-top:calc(3px + var(--sa-top))}
  #pcname.show{display:none}   /* telefono: basta l'iniziale sul quadrato */
 }
 @media (max-height:500px) and (-webkit-min-device-pixel-ratio:2),(max-height:500px) and (min-aspect-ratio:21/10){
- #wband{right:env(safe-area-inset-right)}
+ #wband{right:var(--sa-right)}
  #pcname.show{display:none}
- .pane{margin-right:calc(56px + env(safe-area-inset-right));padding-right:0}
+ .pane{margin-right:calc(56px + var(--sa-right));padding-right:0}
 }

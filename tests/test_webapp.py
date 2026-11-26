@@ -122,6 +122,13 @@ class EmbedClientTest(unittest.TestCase):
     def test_remote_frame_style(self):
         self.assertIn("#remote{", self.css)
 
+    def test_safe_areas_passed_to_frame(self):
+        # the frame covers the whole screen; the framed page uses the home page's iPhone safe areas (--sa-*)
+        self.assertNotRegex(self.css, r"env\(safe-area-inset-\w+\)(?!;--sa-|\})")
+        self.assertIn(":root{--sa-top:env(safe-area-inset-top)", self.css)
+        self.assertIn('"#sa=" + saNow().join(",")', self.js)
+        self.assertIn('d.td === "sa" && saOk(d.v)', self.js)
+
     def test_remote_frame_switch_is_seamless(self):
         # the new frame stays hidden until drawn; going home fades it out after this page has updated
         self.assertIn("#remote.rmwait,#remote.rmgone{opacity:0;pointer-events:none}", self.css)

@@ -48,6 +48,7 @@ var HASH = (location.hash || "").slice(1);  /* #mix, #set-td ... apre subito una
 var IOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
 /* il token sparisce dalla barra indirizzi. Su iPhone resta: "Aggiungi alla schermata Home" salva l'indirizzo
    della pagina e l'app aggiunta non condivide i cookie di Safari (senza token non si aprirebbe). */
+var SA_HASH = location.hash;   /* zone sicure passate dalla pagina di casa (#sa=...), prima di pulire l'indirizzo */
 try { history.replaceState(null, "", IOS ? "/?t=" + TOKEN : "/"); } catch (e) {}
 /* iPhone: Safari ignora user-scalable=no; niente zoom con due dita (ruberebbe i gesti di TabDeck) */
 document.addEventListener("gesturestart", function (e) { e.preventDefault(); }, false);  /* il token sparisce dalla barra indirizzi */
@@ -2052,8 +2053,26 @@ function showRemote(url, id, nm) {
   }, false);
   try { if (document.activeElement && document.activeElement.blur) { document.activeElement.blur(); } } catch (e) {}
   pcClose(); fanClose();
-  f.src = url;
+  f.src = url + "#sa=" + saNow().join(",");
   document.body.appendChild(f);
+}
+/* zone sicure (notch, barra home dell'iPhone) di questa pagina, in px: [sopra, destra, sotto, sinistra] */
+function saNow() {
+  var d = document.createElement("div"), s, v;
+  d.style.cssText = "position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;padding:var(--sa-top) var(--sa-right) var(--sa-bottom) var(--sa-left)";
+  document.body.appendChild(d); s = getComputedStyle(d);
+  v = [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft].map(function (x) { return Math.round(parseFloat(x) || 0); });
+  document.body.removeChild(d);
+  return v;
+}
+function saSet(v) {   /* nell'iframe: le zone sicure della pagina di casa */
+  var k = ["top", "right", "bottom", "left"], i;
+  for (i = 0; i < 4; i++) { document.documentElement.style.setProperty("--sa-" + k[i], v[i] + "px"); }
+}
+function saOk(v) {
+  if (!v || v.length !== 4) { return false; }
+  for (var i = 0; i < 4; i++) { if (typeof v[i] !== "number" || !(v[i] >= 0 && v[i] <= 200)) { return false; } }
+  return true;
 }
 var rmLeaving = null;   /* iframe che sta sparendo (ritorno a casa) */
 function rmDrop(f) { if (f && f.parentNode) { f.parentNode.removeChild(f); } }
@@ -2105,13 +2124,22 @@ if (!EMBED) {
     var n = RM.nm; hideRemote(); status("err", n + " non risponde");
   }, 1000);
   document.addEventListener("visibilitychange", function () { if (RM && !document.hidden) { RM.t = Date.now(); } }, false);
+  window.addEventListener("resize", function () {   /* rotazione: le zone sicure cambiano */
+    if (RM) { RM.f.contentWindow.postMessage({td: "sa", v: saNow()}, RM.o); }
+  }, false);
 } else {
   /* dentro l'iframe: si ascolta solo la pagina di casa */
   window.addEventListener("message", function (e) {
     var d = e.data;
     if (e.source !== window.parent || e.origin !== EMBED) { return; }
     if (d && typeof d === "object" && d.td === "err" && typeof d.name === "string") { status("err", d.name.slice(0, 40) + " non risponde"); }
+    if (d && typeof d === "object" && d.td === "sa" && saOk(d.v)) { saSet(d.v); }
   }, false);
+  (function () {
+    var m = /[#&]sa=(\d{1,3}),(\d{1,3}),(\d{1,3}),(\d{1,3})/.exec(SA_HASH), v;
+    v = m ? [+m[1], +m[2], +m[3], +m[4]] : [0, 0, 0, 0];   /* senza valori: niente zone sicure doppie */
+    if (saOk(v)) { saSet(v); }
+  })();
   /* "sono vivo" ogni 3 s, ma solo finche' questo PC risponde (online: dal ping) */
   var aliveTick = function () { if (online) { parent.postMessage({td: "alive"}, EMBED); } };
   aliveTick(); setInterval(aliveTick, 3000);
