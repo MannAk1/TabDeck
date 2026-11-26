@@ -267,7 +267,7 @@ class ReadCategoryTest(unittest.TestCase):
         self.assertIsNone(self.read("garbage")[0])
         self.assertIsNone(self.read("")[0])
         with mock.patch.object(subprocess, "run") as m:
-            for bad in ("nonsense", "", None, "1.2.3.4; Remove-NetFirewallRule", "172.20.10.2' ; x"):
+            for bad in ("nonsense", "", None, "1.2.3.4; Remove-NetFirewallRule", "172.20.10.2' ; x", "fe80::1%x;calc", "::1"):
                 self.assertIsNone(firewall.read_category(bad), bad)
             m.assert_not_called()
         with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("powershell", 15)):

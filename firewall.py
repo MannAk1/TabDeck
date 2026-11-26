@@ -66,7 +66,10 @@ def read_category(ip):
     """La categoria della rete a cui appartiene l'indirizzo (Get-NetConnectionProfile): "Public", "Private",
     "Domain", oppure None se non si riesce a leggerla (nessun falso allarme). Solo lettura."""
     try:
-        addr = str(ipaddress.ip_address(ip))
+        a = ipaddress.ip_address(ip)
+        if a.version != 4:      # niente IPv6 (un "%scope" passerebbe nel comando)
+            return None
+        addr = str(a)
         script = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
                   "Get-NetIPAddress -IPAddress %s | Get-NetConnectionProfile | "
                   "ForEach-Object { [string]$_.NetworkCategory }" % addr)
