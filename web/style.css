@@ -810,6 +810,15 @@ body.setopen .pane,body.setopen #bar{visibility:hidden}
 #pcname.show{display:block}
 #pcpop{position:fixed;right:8px;bottom:60px;z-index:14;display:none;min-width:200px;max-width:80vw;padding:6px;background:var(--panel);border:1px solid var(--amber)}
 #pcpop.show{display:block}
+/* l'altro PC dentro questa pagina: iframe sopra tutto (anche stato ed elenchi), la pagina di casa resta viva sotto.
+   Su iPhone l'iframe sta dentro le zone sicure (notch, barra home): dentro un iframe env(safe-area-*) vale 0.
+   L'ombra larga copre la pagina di casa attorno. */
+#remote{position:fixed;left:0;top:0;width:100%;height:100%;border:0;margin:0;padding:0;z-index:1000;display:block;
+ background:var(--bg);box-shadow:0 0 0 100vmax var(--bg);
+ left:env(safe-area-inset-left);top:env(safe-area-inset-top);
+ width:calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right));
+ height:calc(100% - env(safe-area-inset-top) - env(safe-area-inset-bottom))}
+img:not([src]){visibility:hidden}   /* icona dell'app ancora in arrivo (data-ai) */
 .pcr{display:flex;align-items:center;gap:12px;padding:0 12px;height:48px;color:var(--text);font-size:16px}
 .pcr.off{color:var(--dim)}
 .pcr:not(.me):not(.off){background:var(--panel2)}

@@ -3436,7 +3436,8 @@ def available_icons():
         return set()
 
 
-ICON_IMG = ('<img src="/appicon/%s.png" alt="" onload="this.previousSibling.style.visibility=\'hidden\'" '
+# senza src: la pagina la carica con XHR (X-Token/X-Device; nell'iframe di un altro PC niente cookie)
+ICON_IMG = ('<img data-ai="%s" alt="" onload="this.previousSibling.style.visibility=\'hidden\'" '
             'onerror="this.parentNode.removeChild(this)">')
 
 

@@ -35,6 +35,11 @@ var DEVICE = "__DEVICE__", APPR = __APPR__;
 var PCS = __PCS__, PCNAME = __PCNAME__, LOCALIN = __LOCALIN__;
 /* EMBED: origine del PC di casa quando questa pagina e' dentro il suo iframe (arrivo con ?e=1), altrimenti "" */
 var EMBED = __EMBED__;
+/* niente ricaricamenti dentro l'iframe: il PC di casa ripete il passaggio (biglietto nuovo, stessa scheda e opzioni) */
+function reloadPage() {
+  if (EMBED) { parent.postMessage({td: "reload", tab: curTab, local: LOCAL}, EMBED); return; }
+  location.reload();
+}
 (function () { var a = document.getElementById("apprst"); if (a) { a.textContent = APPR ? "Attiva" : "Disattivata"; } })();
 try { if (DEVICE) { localStorage.setItem("tdd", DEVICE); } else { DEVICE = localStorage.getItem("tdd") || ""; } } catch (e) {}
 var TOKEN = "__TOKEN__", LOADOUT = __LOADOUT__, SETTINGS = __SETTINGS__, ALWAYS = __ALWAYS__, HOLD_MS = __HOLD__, editMode = false, online = true, multiActive = false;
@@ -91,34 +96,101 @@ function paintLocal() {
   o.addEventListener("click", function () {
     var k = o.parentNode.getAttribute("data-l"), v = o.getAttribute("data-v");
     setLocal(k, v);
-    if (k === "fs") { if (v === "off") { if (document.fullscreenElement) { document.exitFullscreen(); } } else { goFull(); } }
+    if (k === "fs") { fsSet(v); }
   }, false);
 });
-/* opzioni arrivate con questo dispositivo da un altro PC: valgono subito e restano nel browser (la scheda no: e' sotto) */
-if (LOCALIN) {
-  for (var lk in LOCALIN) {
-    if (lk !== "tab" && LOCAL_OK.hasOwnProperty(lk) && LOCAL_OK[lk].indexOf(LOCALIN[lk]) >= 0) { setLocal(lk, LOCALIN[lk]); }
+/* opzioni arrivate da fuori (con LOCALIN all'apertura, o dall'iframe al ritorno a casa): solo chiavi note con un
+   valore ammesso (LOCAL_OK, le stesse regole di clean_local sul PC) */
+function cleanLocal(o) {
+  var r = {}, k;
+  if (!o || typeof o !== "object") { return r; }
+  for (k in LOCAL_OK) {
+    if (LOCAL_OK.hasOwnProperty(k) && Object.prototype.hasOwnProperty.call(o, k) && typeof o[k] === "string" &&
+        LOCAL_OK[k].indexOf(o[k]) >= 0) { r[k] = o[k]; }
   }
+  return r;
 }
+/* valgono subito e restano nel browser; la scheda (o.tab) va con applyTab, quando le sezioni sono pronte */
+function applyLocal(o) { var c = cleanLocal(o), k; for (k in c) { setLocal(k, c[k]); } }
+function applyTab(t) { if (typeof t === "string" && TABS.indexOf(t) >= 0) { showTab(t); } }
+if (LOCALIN) { applyLocal(LOCALIN); }
 paintLocal();
 if (!document.documentElement.requestFullscreen) {
   var fsOpt = document.querySelector('.lseg[data-l="fs"]');
   if (fsOpt) { fsOpt.parentNode.style.display = "none"; }
 }
-/* schermo intero: Chrome lo concede solo dopo un tocco, quindi lo chiediamo al primo tocco (se non e' disattivato) */
+/* schermo intero: Chrome lo concede solo dopo un tocco, quindi lo chiediamo al primo tocco (se non e' disattivato).
+   Dentro l'iframe (EMBED) mai requestFullscreen: lo schermo intero e' della pagina di casa, glielo si chiede
+   ({td:"fs"}; il tocco qui vale anche per lei) al massimo ogni 2 s. */
+var fsAsk = 0;
 function goFull(e) {
   var d = document.documentElement;
   if (e && e.target && e.target.closest && e.target.closest(".lseg")) { return; }   /* il tocco sull'opzione decide da se' */
+  if (EMBED) {
+    if (LOCAL.fs === "on" && Date.now() - fsAsk > 2000) { fsAsk = Date.now(); parent.postMessage({td: "fs", v: "auto"}, EMBED); }
+    return;
+  }
   if (LOCAL.fs === "on" && !document.fullscreenElement && d.requestFullscreen) {
     var p = d.requestFullscreen({navigationUI: "hide"});
     if (p && p.catch) { p.catch(function () {}); }
   }
 }
 document.addEventListener("touchend", goFull, true);
+function fsSet(v) {   /* opzione "Schermo intero" scelta (qui o, dalla pagina di casa, nell'iframe) */
+  if (EMBED) { parent.postMessage({td: "fs", v: v}, EMBED); return; }
+  if (v !== "off") { goFull(); return; }
+  if (document.fullscreenElement && document.exitFullscreen) {
+    var p = document.exitFullscreen();
+    if (p && p.catch) { p.catch(function () {}); }
+  }
+}
 function cls(el, c, on) { el.classList[on ? "add" : "remove"](c); }
 function flash(el, c) {
   cls(el, "on", false); cls(el, c, true);
   setTimeout(function () { cls(el, c, false); }, 400);
+}
+/* immagini del PC (/appicon/, /cover/): XHR con X-Token/X-Device -> object URL, perche' nell'iframe di casa non ci
+   sono cookie. Un'immagine nuova sullo stesso <img> libera la precedente. Le icone delle app hanno per nome il
+   contenuto (stessa chiave = stessa immagine): un object URL per chiave (IMGC), mai liberato, chi aspetta la stessa
+   chiave si accoda (IMGW). Nell'HTML le icone sono <img data-ai="chiave"> senza src: loadIcons le carica. */
+var IMGC = {}, IMGW = {};
+function imgFail(img) { try { if (img.onerror) { img.onerror(); } } catch (e) {} }
+function imgSet(img, u) {
+  if (img._ou && img._ou !== u) { URL.revokeObjectURL(img._ou); }
+  img._ou = u; img.src = u;
+}
+function loadImg(img, path) {
+  var keep = path.indexOf("/appicon/") === 0, x = new XMLHttpRequest();
+  if (keep && IMGC[path]) { img.src = IMGC[path]; return; }
+  if (keep && IMGW[path]) { IMGW[path].push(img); return; }
+  if (keep) { IMGW[path] = [img]; }
+  x.onreadystatechange = function () {
+    if (x.readyState !== 4) { return; }
+    var u = x.status === 200 && x.response && window.URL && URL.createObjectURL ? URL.createObjectURL(x.response) : "", w;
+    if (!keep) {
+      if (!u) { imgFail(img); } else if (!img.parentNode) { URL.revokeObjectURL(u); } else { imgSet(img, u); }   /* gia' tolta */
+      return;
+    }
+    w = IMGW[path] || []; delete IMGW[path];
+    if (u) { IMGC[path] = u; }
+    w.forEach(function (im) { if (u) { im.src = u; } else { imgFail(im); } });
+  };
+  try {
+    x.open("GET", path, true);
+    x.responseType = "blob";
+    x.setRequestHeader("X-Token", TOKEN); if (DEVICE) { x.setRequestHeader("X-Device", DEVICE); }
+    x.timeout = 8000;
+    x.send();
+  } catch (e) { x.onreadystatechange = null; delete IMGW[path]; imgFail(img); }
+}
+function loadIcons(root) {
+  var ims = root.tagName === "IMG" ? [root] : root.querySelectorAll ? root.querySelectorAll("img[data-ai]") : [], i, k;
+  for (i = 0; i < ims.length; i++) {
+    k = ims[i].getAttribute("data-ai");
+    if (k === null) { continue; }
+    ims[i].removeAttribute("data-ai");
+    loadImg(ims[i], "/appicon/" + encodeURIComponent(k) + ".png");
+  }
 }
 function post(path, body, cb, ms) {
   var x = new XMLHttpRequest();
@@ -237,7 +309,7 @@ function ping() {
   x.onreadystatechange = function () {
     if (x.readyState !== 4) { return; }
     var ok = x.status === 200;
-    if (x.status === 403 && /"(pending|refused|locked)"/.test(x.responseText)) { location.reload(); return; }   /* tolto o in attesa: pagina d'attesa */
+    if (x.status === 403 && /"(pending|refused|locked)"/.test(x.responseText)) { reloadPage(); return; }   /* tolto o in attesa: pagina d'attesa */
     if (ok) {
       try {
         var s = JSON.parse(x.responseText);
@@ -306,7 +378,7 @@ function renderWins(list) {
   winKey = key;
   wlist.innerHTML = ord.map(function (w) {
     var app = w.x.replace(/\.exe$/i, ""), mono = app.replace(/[^A-Za-z0-9]/g, "").slice(0, 2).toUpperCase() || "?";
-    var img = w.i ? '<img src="/appicon/' + w.i + '.png" alt="" onload="this.previousSibling.style.visibility=\'hidden\'" onerror="this.parentNode.removeChild(this)">' : "";
+    var img = w.i ? '<img data-ai="' + esc(w.i) + '" alt="" onload="this.previousSibling.style.visibility=\'hidden\'" onerror="this.parentNode.removeChild(this)">' : "";
     return '<button class="b wbt' + (w.fg ? " fg" : "") + (w.min ? " mn" : "") + '" data-hw="' + w.h + '" data-n="' + esc(w.t) +
       '" style="--c:hsl(' + hue(app.toLowerCase()) + ',65%,62%)"><span class="wbi"><span>' + esc(mono) + "</span>" + img +
       '</span><span class="wbtt"><b>' + esc(w.t) + "</b><i>" + esc(app) + "</i></span></button>";
@@ -368,7 +440,7 @@ function renderRun(r) {
     if (!id) { el.innerHTML = GRP_HTML[g]; return; }
     var a = RUN.apps[id], it = document.querySelector('.gpop .b[data-id="' + id + '"]'), mo = it && it.querySelector(".mo");
     el.innerHTML = '<span class="ic"><span class="mo">' + esc(mo ? mo.textContent : "") + '</span>' +
-      (a.i ? '<img src="/appicon/' + a.i + '.png" alt="" onload="this.previousSibling.style.visibility=\'hidden\'" onerror="this.parentNode.removeChild(this)">' : "") +
+      (a.i ? '<img data-ai="' + esc(a.i) + '" alt="" onload="this.previousSibling.style.visibility=\'hidden\'" onerror="this.parentNode.removeChild(this)">' : "") +
       '</span><span class="l">' + esc(a.n) + '</span><span class="h mono">attivo &middot; tieni per la lista</span>';
   });
 }
@@ -473,7 +545,7 @@ function bindPop(p) {
    I riferimenti tenuti da parte (volume, microfono, Discord, gruppi) vanno ripresi dai nuovi riquadri. */
 function refreshGeneral(done) {
   dcGet("/general", function (code, j) {
-    if (code !== 200 || !j || typeof j.secs !== "string") { location.reload(); return; }   /* ripiego sicuro */
+    if (code !== 200 || !j || typeof j.secs !== "string") { reloadPage(); return; }   /* ripiego sicuro */
     if (j.rev !== undefined) { cfgRev = j.rev; }
     if (j.settings) { SETTINGS = j.settings; paintSettings(); }
     var grid = document.getElementById("grid"), tmp = document.createElement("div"), fresh = [grid], nodes, ref;
@@ -681,11 +753,11 @@ document.getElementById("updgo").addEventListener("click", function () {
   if (!UPD || !UPD.newer) { return; }
   if (!confirm("Aggiornare TabDeck alla " + UPD.latest + "? Le tue impostazioni restano; la versione attuale viene salvata e, se la nuova non parte, viene ripristinata da sola.")) { return; }
   status("", "Scarico la " + UPD.latest + "...");
-  updPost("apply", function () { status("", "Aggiornamento in corso..."); setOpen(false); setTimeout(function () { location.reload(); }, 20000); });
+  updPost("apply", function () { status("", "Aggiornamento in corso..."); setOpen(false); setTimeout(reloadPage, 20000); });
 }, false);
 document.getElementById("updback").addEventListener("click", function () {
   if (!confirm("Tornare alla versione precedente di TabDeck? Le tue impostazioni restano.")) { return; }
-  updPost("rollback", function () { status("", "Ritorno alla versione precedente..."); setOpen(false); setTimeout(function () { location.reload(); }, 15000); });
+  updPost("rollback", function () { status("", "Ritorno alla versione precedente..."); setOpen(false); setTimeout(reloadPage, 15000); });
 }, false);
 updPost("status", function (j) { updResult(j.result); });
 [].forEach.call(document.querySelectorAll(".stab"), function (t) {
@@ -922,12 +994,12 @@ function dcSetPaint() {
 [].forEach.call(document.querySelectorAll("[data-sa]"), function (b) {
   b.addEventListener("click", function () {
     var a = b.getAttribute("data-sa");
-    if (a === "reload") { location.reload(); return; }
+    if (a === "reload") { reloadPage(); return; }
     if (a === "restart") {
       post("/restart", "", function (code) {
         if (code !== 200) { status("err", "Errore " + code); return; }
         status("", "Riavvio TabDeck..."); setOpen(false);
-        setTimeout(function () { location.reload(); }, 9000);
+        setTimeout(reloadPage, 9000);
       });
       return;
     }
@@ -964,11 +1036,11 @@ function setCover(c) {
   if (c === coverKey) { return; }
   coverKey = c;
   var box = $("npc"), old = box.getElementsByTagName("img")[0];
-  if (old) { box.removeChild(old); }
+  if (old) { if (old._ou) { URL.revokeObjectURL(old._ou); } box.removeChild(old); }
   if (c) {
     var img = new Image();
     img.onerror = function () { if (img.parentNode) { img.parentNode.removeChild(img); } };
-    img.src = "/cover/" + c; box.appendChild(img);
+    box.appendChild(img); loadImg(img, "/cover/" + encodeURIComponent(c));
   }
 }
 function setPlaying(on) { NP.play = on; cls(npEl, "playing", on); }
@@ -984,7 +1056,7 @@ function renderNP(m) {
   var ak = m.i + "|" + m.an;
   if (ak !== npAppKey) {
     npAppKey = ak;
-    $("npapp").innerHTML = (m.i ? '<img src="/appicon/' + m.i + '.png" alt="">' : "") + "<span>" + esc(m.an) + "</span>";
+    $("npapp").innerHTML = (m.i ? '<img data-ai="' + esc(m.i) + '" alt="">' : "") + "<span>" + esc(m.an) + "</span>";
   }
   NP.dur = m.dur; NP.pos = m.pos; NP.t0 = Date.now(); setPlaying(m.st === "play");
   cls(npEl, "nodur", !m.dur);
@@ -1112,7 +1184,7 @@ function renderMix(apps, master) {
       if (!a.i) { return; }
       var box = MIX[a.k].el.querySelector(".msi"), img = new Image();
       img.onload = function () { box.firstChild.style.visibility = "hidden"; box.appendChild(img); };
-      img.src = "/appicon/" + a.i + ".png";
+      loadImg(img, "/appicon/" + encodeURIComponent(a.i) + ".png");
     });
   }
   list.forEach(function (a) {
@@ -1920,20 +1992,103 @@ fan.addEventListener("click", function (e) {
   });
   cls(home, "cur", curTab === "grid");
 })();
-/* altri PC: il quadrato PC apre l'elenco; un tocco su un PC acceso porta questo dispositivo la' (con opzioni e scheda) */
+/* altri PC: il quadrato PC apre l'elenco; un tocco su un PC acceso porta questo dispositivo la' (con opzioni e scheda).
+   La pagina non si lascia mai (Android perderebbe lo schermo intero, l'app di iPhone tornerebbe con le barre):
+   l'altro PC si vede in <iframe id="remote"> sopra tutto e questa pagina resta viva sotto. Ogni passaggio
+   successivo lo decide questa pagina: l'iframe le manda {td:"go"} e i biglietti li chiede sempre lei. */
 var pcPop = document.getElementById("pcpop"), pcSq = document.getElementById("pcsq"), pcBusy = false;
+var RM = null;   /* iframe aperto: {f: iframe, o: origine del biglietto, id, nm: nome del PC, t: ultimo messaggio} */
 function pcClose() { cls(pcPop, "show", false); }
-function pcSwitch(id, nm) {
+function pcById(id) { for (var i = 0; i < PCS.length; i++) { if (PCS[i].id === id) { return PCS[i]; } } return null; }
+function pcSwitch(id, nm, tab, local) {
   if (pcBusy) { return; }
   pcBusy = true; pcClose(); status("", nm);
-  function fail(n) { pcBusy = false; status("err", n + " non risponde"); }
-  post("/switch", "to=" + encodeURIComponent(id) + "&tab=" + encodeURIComponent(curTab) + "&local=" + encodeURIComponent(JSON.stringify(LOCAL)),
+  function fail(n) {
+    pcBusy = false;
+    if (RM && RM.id === id) { hideRemote(); }   /* il PC nell'iframe non da' un biglietto nuovo: si torna qui */
+    else if (RM) { RM.f.contentWindow.postMessage({td: "err", name: n}, RM.o); }   /* resta l'altro PC: lo dice lui */
+    status("err", n + " non risponde");
+  }
+  post("/switch", "to=" + encodeURIComponent(id) + "&tab=" + encodeURIComponent(tab || curTab) +
+    "&local=" + encodeURIComponent(JSON.stringify(local || LOCAL)),
     function (code, txt) {
       var j = null;
       if (code === 200) { try { j = JSON.parse(txt); } catch (e) {} }
-      if (j && typeof j.url === "string") { location.replace(j.url); return; }
+      if (j && typeof j.url === "string" && remoteOrigin(j.url)) { pcBusy = false; showRemote(j.url + "&e=1", id, nm); return; }
       fail(j && j.err === "down" && j.name ? String(j.name) : nm);
     }, 8000);
+}
+/* origine (schema://host:porta) del biglietto: l'unica da cui si accettano messaggi dell'iframe */
+function remoteOrigin(u) {
+  var m = /^(https?):\/\/([^\/?#@\s]+)\//i.exec(u), sc, h;
+  if (!m) { return ""; }
+  sc = m[1].toLowerCase(); h = m[2].toLowerCase();
+  if ((sc === "http" && /:80$/.test(h)) || (sc === "https" && /:443$/.test(h))) { h = h.replace(/:\d+$/, ""); }   /* come event.origin */
+  return sc + "://" + h;
+}
+function showRemote(url, id, nm) {
+  var f = document.createElement("iframe"), o = remoteOrigin(url);
+  if (RM) { hideRemote(true); }
+  f.id = "remote"; f.setAttribute("title", nm);
+  RM = {f: f, o: o, id: id, nm: nm, t: Date.now()};   /* 10 s di tempo per caricare, poi conta dall'ultimo messaggio */
+  f.addEventListener("load", function () { if (RM && RM.f === f) { RM.t = Date.now(); } }, false);
+  try { if (document.activeElement && document.activeElement.blur) { document.activeElement.blur(); } } catch (e) {}
+  pcClose(); fanClose();
+  f.src = url;
+  document.body.appendChild(f);
+}
+function hideRemote(swap) {
+  if (!RM) { return; }
+  var f = RM.f; RM = null;
+  if (f.parentNode) { f.parentNode.removeChild(f); }
+  if (!swap && curTab === "grid") { ping(); }
+}
+function pcGo(id, nm) {   /* tocco su un PC dell'elenco */
+  if (!EMBED) { pcSwitch(id, nm); return; }
+  pcClose(); status("", nm);
+  parent.postMessage({td: "go", to: id, tab: curTab, local: LOCAL}, EMBED);
+}
+if (!EMBED) {
+  /* messaggi dall'iframe: solo dalla sua finestra e dall'origine del biglietto; to = un PC del NOSTRO elenco */
+  window.addEventListener("message", function (e) {
+    var d = e.data, pc, tab;
+    if (!RM || e.source !== RM.f.contentWindow || e.origin !== RM.o) { return; }
+    if (!d || typeof d !== "object" || typeof d.td !== "string") { return; }
+    RM.t = Date.now();
+    tab = typeof d.tab === "string" && TABS.indexOf(d.tab) >= 0 ? d.tab : null;
+    if (d.td === "go" || d.td === "home") {
+      pc = d.td === "home" ? PCS[0] : typeof d.to === "string" ? pcById(d.to) : null;
+      if (!pc) { return; }
+      if (pc.me) {   /* a casa: via l'iframe, opzioni e scheda di la' valgono qui */
+        hideRemote(); applyLocal(d.local); applyTab(tab); status("ok", "connesso");
+        if (LOCAL.fs === "off") { fsSet("off"); }
+        return;
+      }
+      if (pc.id === RM.id) { return; }
+      if (!pc.on) { RM.f.contentWindow.postMessage({td: "err", name: String(pc.name)}, RM.o); return; }
+      pcSwitch(pc.id, String(pc.name), tab, cleanLocal(d.local));
+    } else if (d.td === "reload") {   /* la pagina nell'iframe si ricaricherebbe: biglietto nuovo, stesso PC */
+      pcSwitch(RM.id, RM.nm, tab, d.local ? cleanLocal(d.local) : null);
+    } else if (d.td === "fs") {   /* non e' un tocco su questa pagina: se il browser rifiuta, pazienza */
+      if (d.v === "on" || d.v === "off") { setLocal("fs", d.v); fsSet(d.v); } else if (d.v === "auto") { goFull(); }
+    }
+  }, false);
+  /* PC spento o rete persa: niente messaggi per 10 s -> via l'iframe (a schermo spento i timer dormono: non conta) */
+  setInterval(function () {
+    if (!RM || document.hidden || Date.now() - RM.t <= 10000) { return; }
+    var n = RM.nm; hideRemote(); status("err", n + " non risponde");
+  }, 1000);
+  document.addEventListener("visibilitychange", function () { if (RM && !document.hidden) { RM.t = Date.now(); } }, false);
+} else {
+  /* dentro l'iframe: si ascolta solo la pagina di casa */
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (e.source !== window.parent || e.origin !== EMBED) { return; }
+    if (d && typeof d === "object" && d.td === "err" && typeof d.name === "string") { status("err", d.name.slice(0, 40) + " non risponde"); }
+  }, false);
+  /* "sono vivo" ogni 3 s, ma solo finche' questo PC risponde (online: dal ping) */
+  var aliveTick = function () { if (online) { parent.postMessage({td: "alive"}, EMBED); } };
+  aliveTick(); setInterval(aliveTick, 3000);
 }
 function pcOpen() {
   var i, pc, row, dot, nmEl;
@@ -1945,7 +2100,7 @@ function pcOpen() {
     nmEl.className = "pcn"; nmEl.textContent = String(pc.name);
     row.appendChild(dot); row.appendChild(nmEl);
     if (pc.me) { var ck2 = document.createElement("span"); ck2.className = "pck"; ck2.textContent = "✓"; row.appendChild(ck2); }
-    else if (pc.on) { (function (id, n) { row.addEventListener("click", function () { pcSwitch(id, n); }, false); })(pc.id, String(pc.name)); }
+    else if (pc.on || EMBED) { (function (id, n) { row.addEventListener("click", function () { pcGo(id, n); }, false); })(pc.id, String(pc.name)); }
     pcPop.appendChild(row);
   }
   pcPop.style.bottom = Math.max(0, window.innerHeight - document.getElementById("bar").getBoundingClientRect().top + 6) + "px";
@@ -1996,8 +2151,16 @@ function gestureEnd(e) {
 document.addEventListener("touchend", gestureEnd, false);      /* fase di bolla: dopo i tasti */
 document.addEventListener("touchcancel", gestureEnd, false);
 try { var savedTab = localStorage.getItem("tabdeck_tab"); if (TABS.indexOf(savedTab) > 0) { showTab(savedTab); } } catch (e) {}
-if (LOCALIN && typeof LOCALIN.tab === "string" && TABS.indexOf(LOCALIN.tab) >= 0) { showTab(LOCALIN.tab); }   /* la scheda che era aperta sull'altro PC */
+if (LOCALIN) { applyTab(LOCALIN.tab); }   /* la scheda che era aperta sull'altro PC */
 if (TABS.indexOf(HASH) >= 0) { showTab(HASH); }
 if (HASH.indexOf("set") === 0) { setOpen(true); setTab(HASH.split("-")[1] || "fav"); }
 [].forEach.call(document.querySelectorAll(".b, #hd2all .s"), bind);
 buildLoadout();
+loadIcons(document);
+if (window.MutationObserver) {
+  new MutationObserver(function (ms) {
+    for (var i = 0; i < ms.length; i++) {
+      for (var j = 0; j < ms[i].addedNodes.length; j++) { if (ms[i].addedNodes[j].nodeType === 1) { loadIcons(ms[i].addedNodes[j]); } }
+    }
+  }).observe(document.body, {childList: true, subtree: true});
+}

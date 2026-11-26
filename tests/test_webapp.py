@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import socket
 import sys
 import unittest
@@ -65,6 +66,65 @@ class WebAppTest(unittest.TestCase):
             self.assertIn(needle, body)
         for slot in ("__PCS__", "__PCNAME__", "__LOCALIN__"):
             self.assertNotIn(slot, body)
+
+
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _src(*parts):
+    with open(os.path.join(ROOT, *parts), encoding="utf-8") as f:
+        return f.read()
+
+
+class EmbedClientTest(unittest.TestCase):
+    """Addendum A, lato pagina: l'altro PC dentro un iframe della pagina di casa (controlli statici)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.js = _src("web", "app.js")
+        cls.css = _src("web", "style.css")
+        cls.wait = _src("web", "wait.html")
+
+    def _reload_body(self, src):
+        m = re.search(r"function reloadPage\(\) \{.*?\n\}", src, re.S)
+        self.assertIsNotNone(m, "reloadPage() missing")
+        return m
+
+    def test_no_reload_outside_reload_page(self):
+        m = self._reload_body(self.js)
+        self.assertIn("location.reload()", m.group(0))
+        rest = self.js[:m.start()] + self.js[m.end():]
+        self.assertNotIn("location.reload(", rest)
+        self.assertNotIn("location.replace(", self.js)   # niente navigazione: il passaggio resta nella pagina
+
+    def test_framed_page_posts_to_embed_origin(self):
+        self.assertRegex(self.js, r"parent\.postMessage\(\{td: \"go\"[^;]*\}, EMBED\)")
+        self.assertRegex(self.js, r"parent\.postMessage\(\{td: \"reload\"[^;]*\}, EMBED\)")
+        self.assertRegex(self.js, r"parent\.postMessage\(\{td: \"alive\"\}, EMBED\)")
+        self.assertRegex(self.js, r"parent\.postMessage\(\{td: \"fs\"[^;]*\}, EMBED\)")
+
+    def test_message_handlers_check_origin_and_source(self):
+        self.assertEqual(self.js.count('addEventListener("message"'), 2)
+        self.assertIn("e.source !== RM.f.contentWindow", self.js)
+        self.assertIn("e.origin !== RM.o", self.js)
+        self.assertIn("e.source !== window.parent", self.js)
+        self.assertIn("e.origin !== EMBED", self.js)
+
+    def test_images_with_headers_not_src(self):
+        self.assertNotRegex(self.js, r'\.src\s*=\s*"/(cover|appicon)/')
+        self.assertNotIn('src="/appicon/', self.js)
+        self.assertNotIn('src="/appicon/', tabdeck.ICON_IMG)
+        self.assertIn('responseType = "blob"', self.js)
+        self.assertIn("URL.createObjectURL", self.js)
+        self.assertIn("URL.revokeObjectURL", self.js)
+
+    def test_remote_frame_style(self):
+        self.assertIn("#remote{", self.css)
+
+    def test_wait_page_refused_branch_matches_poll(self):
+        self.assertIn('if (STATE !== "pending" && !(DEVICE || SAVED))', self.wait)
+        self.assertRegex(self.wait, r"parent\.postMessage\(\{td: \"alive\"\}, EMBED\)")
 
 
 if __name__ == "__main__":
