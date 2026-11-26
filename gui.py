@@ -208,6 +208,7 @@ def schema_hit(targets, x, y):
 FIREWALL_TEXT = {
     "missing": "nessuna regola per TabDeck: telefoni e altri PC non si collegano",
     "disabled": "la regola di TabDeck e' disattivata",
+    "profile": "la regola non vale per questo tipo di rete (Pubblica/Privata): premi Copia comando",
     "wide": "la regola e' aperta a indirizzi fuori dalla rete dell'hotspot",
     "noprogram": "la regola non e' limitata al Python di TabDeck",
     "program_mismatch": "la regola non copre il Python in uso (aggiornato, spostato o avviato da tabdeck.bat?)",

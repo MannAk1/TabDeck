@@ -25,7 +25,8 @@ def rule(**kw):
 
 class CheckTest(unittest.TestCase):
     def chk(self, rules, **kw):
-        return firewall.check(rules, kw.get("port", 8765), kw.get("py", PY), kw.get("subnet", SUBNET))
+        return firewall.check(rules, kw.get("port", 8765), kw.get("py", PY), kw.get("subnet", SUBNET),
+                              category=kw.get("category"))
 
     def test_good_rule_has_no_issues(self):
         self.assertEqual(self.chk([rule()]), [])
@@ -90,6 +91,34 @@ class CheckTest(unittest.TestCase):
         r = rule(remote=["Any"], program="Any")
         self.assertEqual(self.chk([r, rule()]), ["wide", "noprogram", "duplicate"])
 
+    def test_profile_mismatch_private_network_public_rule(self):
+        # il caso del portatile: l'hotspot e' una rete Private, la regola vale solo per Public
+        self.assertEqual(self.chk([rule(profile="Public")], category="Private"), ["profile"])
+        self.assertEqual(self.chk([rule(profile="Private")], category="Public"), ["profile"])
+        # regola attiva solo se copre: una disattivata non conta, una seconda che copre basta
+        self.assertEqual(self.chk([rule(profile="Public", enabled=False)], category="Private"), ["disabled"])
+        self.assertEqual(self.chk([], category="Private"), ["missing"])
+        self.assertEqual(self.chk([rule(profile="Public"), rule(profile="Private", enabled=False)],
+                                  category="Private"), ["profile", "duplicate"])
+        self.assertEqual(self.chk([rule(profile="Public"), rule(profile="Private")], category="Private"),
+                         ["duplicate"])
+        self.assertEqual(self.chk([rule(profile="Private")], category="Private"), [])
+        # "profile" viene prima di "wide"
+        self.assertEqual(self.chk([rule(profile="Public", remote=["Any"])], category="Private"), ["profile", "wide"])
+
+    def test_profile_any_and_list_cover(self):
+        for prof in ("Any", "", "Domain, Private", "private,Public", "PRIVATE", "Domain,Private,Public"):
+            self.assertEqual(self.chk([rule(profile=prof)], category="Private"), [], prof)
+        self.assertEqual(self.chk([rule(profile="Domain, Public")], category="Private"), ["profile"])
+        self.assertEqual(self.chk([rule(profile="Domain")], category="Domain"), [])
+
+    def test_no_category_no_profile_issue(self):
+        self.assertEqual(self.chk([rule(profile="Public")]), [])
+        self.assertEqual(firewall.check([rule(profile="Public")], 8765, PY, SUBNET, None, None), [])
+        self.assertIn("profile", firewall.ISSUES)
+        self.assertEqual(firewall.ISSUES.index("profile"), firewall.ISSUES.index("disabled") + 1)
+        self.assertEqual(firewall.ISSUES.index("profile") + 1, firewall.ISSUES.index("wide"))
+
 
 class FixTest(unittest.TestCase):
     def test_exact_pieces(self):
@@ -135,6 +164,15 @@ class FixTest(unittest.TestCase):
         self.assertEqual(firewall.pick_profile([], 8765, "192.168.1.0/24"), "Private")
         # profilo "Any"/lista non valida per -Profile singolo: ripiega sul predefinito
         self.assertEqual(firewall.pick_profile([rule(profile="Any")], 8765, "172.20.10.0/28"), "Public")
+
+    def test_pick_profile_prefers_category(self):
+        # la rete reale vince sul profilo della regola attuale e sul predefinito
+        self.assertEqual(firewall.pick_profile([rule(profile="Public")], 8765, "172.20.10.0/28", "Private"), "Private")
+        self.assertEqual(firewall.pick_profile([], 8765, "172.20.10.0/28", "Private"), "Private")
+        self.assertEqual(firewall.pick_profile([], 8765, "192.168.1.0/24", "Domain"), "Domain")
+        # categoria sconosciuta/assente: comportamento di prima
+        self.assertEqual(firewall.pick_profile([rule(profile="Private")], 8765, "172.20.10.0/28", None), "Private")
+        self.assertEqual(firewall.pick_profile([], 8765, "172.20.10.0/28", "Bogus"), "Public")
 
 
 class HelpersTest(unittest.TestCase):
@@ -216,10 +254,45 @@ class ReadRulesTest(unittest.TestCase):
             self.assertEqual(kw["creationflags"], subprocess.CREATE_NO_WINDOW)
 
 
+class ReadCategoryTest(unittest.TestCase):
+    def read(self, out, code=0, ip="172.20.10.2"):
+        with mock.patch.object(subprocess, "run", return_value=_cp(out, code)) as m:
+            return firewall.read_category(ip), m
+
+    def test_read_category_parses_and_fails_to_none(self):
+        self.assertEqual(self.read("Private\r\n")[0], "Private")
+        self.assertEqual(self.read("Public\n")[0], "Public")
+        self.assertEqual(self.read("DomainAuthenticated")[0], "Domain")
+        self.assertIsNone(self.read("Private\r\n", 1)[0])
+        self.assertIsNone(self.read("garbage")[0])
+        self.assertIsNone(self.read("")[0])
+        with mock.patch.object(subprocess, "run") as m:
+            for bad in ("nonsense", "", None, "1.2.3.4; Remove-NetFirewallRule", "172.20.10.2' ; x"):
+                self.assertIsNone(firewall.read_category(bad), bad)
+            m.assert_not_called()
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("powershell", 15)):
+            self.assertIsNone(firewall.read_category("172.20.10.2"))
+        with mock.patch.object(subprocess, "run", side_effect=OSError("no powershell")):
+            self.assertIsNone(firewall.read_category("172.20.10.2"))
+
+    def test_command_is_read_only_and_hidden(self):
+        _, m = self.read("Private")
+        args, kw = m.call_args
+        script = " ".join(args[0])
+        self.assertIn("Get-NetIPAddress -IPAddress 172.20.10.2", script)
+        self.assertIn("Get-NetConnectionProfile", script)
+        for bad in ("New-", "Set-", "Remove-", "Enable-", "Disable-"):
+            self.assertNotIn(bad, script)
+        self.assertEqual(kw["timeout"], 15)
+        self.assertEqual(args[0][:3], ["powershell", "-NoProfile", "-Command"])
+        if sys.platform == "win32":
+            self.assertEqual(kw["creationflags"], subprocess.CREATE_NO_WINDOW)
+
+
 class TextTest(unittest.TestCase):
     def test_every_issue_has_italian_text(self):
         import gui
-        for issue in ("missing", "disabled", "wide", "noprogram", "program_mismatch", "duplicate"):
+        for issue in ("missing", "disabled", "profile", "wide", "noprogram", "program_mismatch", "duplicate"):
             self.assertTrue(gui.FIREWALL_TEXT[issue])
         self.assertEqual(gui.firewall_text(["missing", "duplicate"]),
                          "Firewall: nessuna regola per TabDeck: telefoni e altri PC non si collegano; "
@@ -236,6 +309,10 @@ class AppTest(unittest.TestCase):
         tabdeck.PORT = 8765
         tabdeck.STATUS.update(state="listening", ip="172.20.10.2")
         self.app = tabdeck._App.__new__(tabdeck._App)
+        # mai il vero PowerShell nei test: la categoria di rete e' sconosciuta salvo diversa indicazione
+        patcher = mock.patch.object(firewall, "read_category", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         td = self.td
@@ -280,6 +357,18 @@ class AppTest(unittest.TestCase):
         both = [rule(program=pyw), rule(name="TabDeck (TCP 8765, hotspot, console)", program=py)]
         with mock.patch.object(firewall, "read_rules", return_value=both), \
                 mock.patch.object(self.td.sys, "executable", py):
+            self.td.firewall_check()
+        self.assertEqual(self.app.firewall()["issues"], [])
+
+    def test_profile_mismatch_reported_and_fix_uses_category(self):
+        with mock.patch.object(firewall, "read_rules", return_value=[rule(profile="Public")]),                 mock.patch.object(firewall, "read_category", return_value="Private") as rc,                 mock.patch.object(self.td.sys, "executable", PY):
+            self.td.firewall_check()
+        rc.assert_called_once_with("172.20.10.2")
+        r = self.app.firewall()
+        self.assertEqual(r["issues"], ["profile"])
+        self.assertIn("-Profile Private -Program '", r["fix"])
+        # categoria illeggibile: nessun avviso sul profilo
+        with mock.patch.object(firewall, "read_rules", return_value=[rule(profile="Public")]),                 mock.patch.object(self.td.sys, "executable", PY):
             self.td.firewall_check()
         self.assertEqual(self.app.firewall()["issues"], [])
 

@@ -5226,8 +5226,9 @@ def firewall_check():
             FIREWALL["result"] = None
             return
         progs = firewall.python_programs(DATA_DIR, sys.executable)     # pythonw.exe e python.exe (tabdeck.bat)
-        issues = firewall.check(rules, PORT, progs, subnet, sys.executable)
-        fix = firewall.fix_command(PORT, progs, firewall.pick_profile(rules, PORT, subnet), subnet)
+        category = firewall.read_category(STATUS.get("ip"))            # Public/Private/Domain, None se non la legge
+        issues = firewall.check(rules, PORT, progs, subnet, sys.executable, category)
+        fix = firewall.fix_command(PORT, progs, firewall.pick_profile(rules, PORT, subnet, category), subnet)
         FIREWALL["result"] = {"issues": issues, "fix": fix}
     except Exception as e:
         print("firewall: %s" % type(e).__name__)

@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 _QUOTES = re.compile("(['\u2018\u2019\u201a\u201b])")   # PowerShell chiude '...' anche con queste
-ISSUES = ("missing", "disabled", "wide", "noprogram", "program_mismatch", "duplicate")
+ISSUES = ("missing", "disabled", "profile", "wide", "noprogram", "program_mismatch", "duplicate")
 HOTSPOT_NET = ipaddress.ip_network("172.20.10.0/24")
 
 _SCRIPT = (
@@ -59,6 +59,26 @@ def read_rules():
             return None
         return [_norm(d) for d in data if isinstance(d, dict)]
     except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def read_category(ip):
+    """La categoria della rete a cui appartiene l'indirizzo (Get-NetConnectionProfile): "Public", "Private",
+    "Domain", oppure None se non si riesce a leggerla (nessun falso allarme). Solo lettura."""
+    try:
+        addr = str(ipaddress.ip_address(ip))
+        script = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+                  "Get-NetIPAddress -IPAddress %s | Get-NetConnectionProfile | "
+                  "ForEach-Object { [string]$_.NetworkCategory }" % addr)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        p = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=15, creationflags=flags)
+        if p.returncode != 0:
+            return None
+        lines = (p.stdout or "").split()
+        word = (lines[0] if lines else "").strip().lower()
+        return {"public": "Public", "private": "Private", "domainauthenticated": "Domain"}.get(word)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
         return None
 
 
@@ -124,10 +144,17 @@ def _key(p):
     return os.path.normcase(os.path.normpath(p))
 
 
-def check(rules, port, programs, subnet, running=None):
+def _covers(profile, category):
+    """Il profilo della regola ("Any", "Public", "Domain, Private", ...) vale per questa categoria di rete?"""
+    parts = [x.strip().lower() for x in (profile or "").split(",")]
+    return "" in parts or "any" in parts or category.lower() in parts
+
+
+def check(rules, port, programs, subnet, running=None, category=None):
     """Problemi delle regole di TabDeck (testi esatti: ISSUES); lista vuota = a posto. `rules` e' il risultato
     di read_rules() (non None); `programs` = python_programs() (o un solo percorso); `subnet` e' la rete reale del
-    PC; `running` = l'interprete in uso (sys.executable), che deve essere coperto da una regola attiva.
+    PC; `running` = l'interprete in uso (sys.executable), che deve essere coperto da una regola attiva;
+    `category` = la categoria della rete (read_category), se nota: una regola attiva deve valere per essa.
     Una regola per programma (pythonw.exe e python.exe della stessa installazione) non e' un doppione."""
     programs = [programs] if isinstance(programs, str) else [p for p in programs or [] if p]
     m = matching(rules, port)
@@ -138,6 +165,8 @@ def check(rules, port, programs, subnet, running=None):
         return ["disabled"]
     net = ipaddress.ip_network(subnet, strict=False)
     found, covered, any_prog = set(), set(), False
+    if category and not any(_covers(r.get("profile"), category) for r in on):
+        found.add("profile")
     for r in on:
         remote = r.get("remote") or ["Any"]
         if not all(_inside(a, net) for a in remote):
@@ -159,8 +188,11 @@ def check(rules, port, programs, subnet, running=None):
     return [i for i in ISSUES if i in found]
 
 
-def pick_profile(rules, port, subnet):
-    """Il profilo per la regola nuova: quello della regola attuale, altrimenti Public sull'hotspot e Private altrove."""
+def pick_profile(rules, port, subnet, category=None):
+    """Il profilo per la regola nuova: la categoria reale della rete se nota, poi quello della regola attuale,
+    altrimenti Public sull'hotspot e Private altrove."""
+    if category in ("Public", "Private", "Domain"):
+        return category
     for r in matching(rules, port):
         if r.get("profile") in ("Public", "Private", "Domain"):
             return r["profile"]
