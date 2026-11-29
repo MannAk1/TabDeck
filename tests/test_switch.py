@@ -484,9 +484,9 @@ class SwitchTest(unittest.TestCase):
         tabdeck.PEERS.seen(B_ID, "Laptop", "127.0.0.1", 9999, "1.7.0")
         tabdeck.PEERS.seen("d" * 32, "Muto", "127.0.0.1", 9997, "1.7.0")
         tabdeck.PEER_UNLINKED.add("d" * 32)
-        self.clock[0] -= 61
-        tabdeck.PEERS.seen(C_ID, "Vecchio", "127.0.0.1", 9998, "1.7.0")     # visto 61 s fa
-        self.clock[0] += 61
+        self.clock[0] -= tabdeck.PEER_ON_S + 1
+        tabdeck.PEERS.seen(C_ID, "Vecchio", "127.0.0.1", 9998, "1.7.0")     # visto oltre PEER_ON_S fa
+        self.clock[0] += tabdeck.PEER_ON_S + 1
         dev = self.approved_dev()
         st, page, _c = self.req("GET", "/", {"X-Token": TOKEN, "X-Device": dev})
         self.assertEqual(st, 200)
@@ -497,6 +497,36 @@ class SwitchTest(unittest.TestCase):
             {"id": "d" * 32, "name": "Muto", "on": False}])
         self.assertEqual(self.js_global(page, "PCNAME"), "Desktop")
         self.assertIsNone(self.js_global(page, "LOCALIN"))
+
+    def test_state_carries_the_same_pcs_as_the_page(self):
+        # la pagina non si ricarica mai: l'elenco dei PC arriva anche nel poll di /state
+        self.link()
+        self.link(C_ID, "Vecchio", port=9998)
+        tabdeck.PEERS.seen(B_ID, "Laptop", "127.0.0.1", 9999, "1.7.0")
+        dev = self.approved_dev()
+        hdr = {"X-Token": TOKEN, "X-Device": dev}
+        st, body, _c = self.req("GET", "/state", hdr)
+        self.assertEqual(st, 200)
+        pcs = json.loads(body)["pcs"]
+        self.assertEqual(pcs, [{"id": A_ID, "name": "Desktop", "me": True, "on": True},
+                               {"id": B_ID, "name": "Laptop", "on": True},
+                               {"id": C_ID, "name": "Vecchio", "on": False}])
+        page = self.req("GET", "/", hdr)[1]
+        self.assertEqual(pcs, self.js_global(page, "PCS"))
+        for p in pcs:                                   # niente indirizzi ne' chiavi
+            self.assertLessEqual(set(p), {"id", "name", "me", "on"})
+        # un PC visto poi: compare acceso al poll successivo, senza ricaricare
+        tabdeck.PEERS.seen(C_ID, "Vecchio", "127.0.0.1", 9998, "1.7.0")
+        self.assertTrue(json.loads(self.req("GET", "/state", hdr)[1])["pcs"][2]["on"])
+
+    def test_state_pcs_empty_without_peers(self):
+        dev = self.approved_dev()
+        tabdeck.ME = tabdeck.PEERS = None
+        self.assertEqual(json.loads(self.req("GET", "/state", {"X-Token": TOKEN, "X-Device": dev})[1])["pcs"], [])
+
+    def test_peer_on_window_covers_hidden_discovery(self):
+        # con la finestra nascosta la ricerca gira ogni 60-63 s: un PC acceso non deve risultare spento tra due sondaggi
+        self.assertEqual(tabdeck.PEER_ON_S, 150)
 
     def test_page_json_escapes_script_close(self):
         self.link(name="</script><b>&")

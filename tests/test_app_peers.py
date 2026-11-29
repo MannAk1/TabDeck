@@ -53,7 +53,7 @@ class AppPeersTest(unittest.TestCase):
         self.assertFalse(rows[B_ID]["linked"])
         self.assertTrue(rows[B_ID]["online"])
         self.assertNotIn("key", rows[A_ID])
-        # visto da piu' di 60 s: spento; scollegato dall'altra parte: segnalato
+        # visto da piu' di PEER_ON_S secondi fa: spento; scollegato dall'altra parte: segnalato
         self.t[0] += tabdeck.PEER_ON_S + 1
         tabdeck.PEER_UNLINKED.add(A_ID)
         rows = {r["id"]: r for r in self.app.peer_rows()}

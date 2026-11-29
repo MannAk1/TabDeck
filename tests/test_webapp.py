@@ -147,6 +147,29 @@ class EmbedClientTest(unittest.TestCase):
         # rifiutato senza DEVICE (niente poll): a casa anche cosi'
         self.assertRegex(self.wait, r"!\(DEVICE \|\| SAVED\)\) \{\n\s*if \(EMBED\) \{ setTimeout\(goHome")
 
+    def test_ping_refreshes_pcs_in_place(self):
+        # la pagina non si ricarica: /state porta l'elenco dei PC e quadrato, nome e menu si rifanno sul posto
+        self.assertIn("if (s.pcs) { pcsSet(s.pcs); }", self.js)
+        m = re.search(r"function pcsSet\(a\) \{.*?\n\}", self.js, re.S)
+        self.assertIn("PCS = a;", m.group(0))
+        self.assertIn("pcPaint();", m.group(0))
+        m = re.search(r"function pcsOk\(a\) \{.*?\n\}", self.js, re.S)
+        for chk in ('typeof p.id !== "string"', 'typeof p.name !== "string"', 'typeof p.on !== "boolean"'):
+            self.assertIn(chk, m.group(0))
+        # un solo disegno, al caricamento e agli aggiornamenti: quadrato se >= 2 PC, menu aperto rifatto
+        m = re.search(r"function pcPaint\(\) \{.*?\n\}", self.js, re.S)
+        self.assertIn("PCS.length >= 2", m.group(0))
+        self.assertIn("pcOpen()", m.group(0))
+        self.assertEqual(self.js.count("PCS.length >= 2"), 1)
+        self.assertRegex(self.js, r"\npcPaint\(\);\n")
+
+    def test_off_pc_rows_are_still_tappable(self):
+        # una riga grigia resta grigia ma un tocco prova comunque il passaggio (il server risponde "down" in fretta)
+        m = re.search(r"function pcOpen\(\) \{.*?\n\}", self.js, re.S)
+        self.assertIn('(pc.on ? "" : " off")', m.group(0))
+        self.assertNotIn("pc.on ||", m.group(0))
+        self.assertIn('addEventListener("click", function () { pcGo(id, n); }', m.group(0))
+
     def test_remote_frame_is_sandboxed(self):
         self.assertIn('f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-modals")', self.js)
         self.assertNotIn("allow-top-navigation", self.js)

@@ -3752,7 +3752,8 @@ def js_json(obj):
             .replace("&", "\\u0026").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
 
 
-PEER_ON_S = 60     # un PC collegato e' "acceso" se la ricerca in rete l'ha visto negli ultimi 60 s
+PEER_ON_S = 150    # un PC collegato e' "acceso" se la ricerca in rete l'ha visto negli ultimi 150 s (con la finestra nascosta
+                   # la ricerca gira ogni 60-63 s: 150 non lo da' spento tra due sondaggi)
 
 
 def peers_online(store):
@@ -4135,6 +4136,7 @@ class Handler(BaseHTTPRequestHandler):
                 st = {}
             st["hd"] = cd_state()
             st["rev"] = CFG_REV
+            st["pcs"] = pcs_list()     # stesso elenco che la pagina riceve al caricamento: la pagina non si ricarica mai
             if "g" in q:
                 st["dc"] = DISCORD.state()
                 if any("_mon" in ROWS[sid] for sid in ROW_SIDS):

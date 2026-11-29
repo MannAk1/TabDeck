@@ -320,6 +320,7 @@ function ping() {
       try {
         var s = JSON.parse(x.responseText);
         if (s.rev !== undefined) { cfgSeen(s.rev); }
+        if (s.pcs) { pcsSet(s.pcs); }
         if (s.hd) { applyCd(s.hd); }
         if (s.run) { renderRun(s.run); }
         if (s.wins) { renderWins(s.wins); }
@@ -2154,21 +2155,41 @@ function pcOpen() {
     nmEl.className = "pcn"; nmEl.textContent = String(pc.name);
     row.appendChild(dot); row.appendChild(nmEl);
     if (pc.me) { var ck2 = document.createElement("span"); ck2.className = "pck"; ck2.textContent = "✓"; row.appendChild(ck2); }
-    else if (pc.on || EMBED) { (function (id, n) { row.addEventListener("click", function () { pcGo(id, n); }, false); })(pc.id, String(pc.name)); }
+    else { (function (id, n) { row.addEventListener("click", function () { pcGo(id, n); }, false); })(pc.id, String(pc.name)); }
     pcPop.appendChild(row);
   }
   pcPop.style.bottom = Math.max(0, window.innerHeight - document.getElementById("bar").getBoundingClientRect().top + 6) + "px";
   cls(pcPop, "show", true);
 }
-if (PCS.length >= 2) {
-  cls(pcSq, "show", true); cls(document.getElementById("pcname"), "show", true);
+/* elenco dei PC: quadrato, nome e menu si rifanno qui, al caricamento e quando /state porta un elenco nuovo */
+function pcPaint() {
+  var multi = PCS.length >= 2;
+  cls(pcSq, "show", multi); cls(document.getElementById("pcname"), "show", multi);
   pcSq.textContent = (PCNAME.charAt(0) || "P").toUpperCase();
   setText(document.getElementById("pcname"), PCNAME);
-  pcSq.addEventListener("click", function () { if (pcPop.classList.contains("show")) { pcClose(); } else { fanClose(); pcOpen(); } }, false);
-  document.addEventListener("click", function (e) {   /* un tocco fuori chiude l'elenco */
-    if (pcPop.classList.contains("show") && !(e.target.closest && (e.target.closest("#pcpop") || e.target.closest("#pcsq")))) { pcClose(); }
-  }, true);
+  if (!multi) { pcClose(); } else if (pcPop.classList.contains("show")) { pcOpen(); }
 }
+/* elenco arrivato da /state: il primo e' questo PC (me), poi gli altri con on; si accetta solo se ben formato */
+function pcsOk(a) {
+  var i, p;
+  if (!(a instanceof Array) || a.length > 32) { return false; }
+  for (i = 0; i < a.length; i++) {
+    p = a[i];
+    if (!p || typeof p !== "object" || typeof p.id !== "string" || typeof p.name !== "string" || typeof p.on !== "boolean") { return false; }
+    if ((i === 0) !== (p.me === true)) { return false; }
+  }
+  return true;
+}
+function pcsSet(a) {
+  if (!pcsOk(a) || JSON.stringify(a) === JSON.stringify(PCS)) { return; }
+  PCS = a; PCNAME = a.length ? a[0].name : "";
+  pcPaint();
+}
+pcPaint();
+pcSq.addEventListener("click", function () { if (pcPop.classList.contains("show")) { pcClose(); } else { fanClose(); pcOpen(); } }, false);
+document.addEventListener("click", function (e) {   /* un tocco fuori chiude l'elenco */
+  if (pcPop.classList.contains("show") && !(e.target.closest && (e.target.closest("#pcpop") || e.target.closest("#pcsq")))) { pcClose(); }
+}, true);
 [].forEach.call(document.getElementsByClassName("tab"), function (t) {
   t.addEventListener("click", function () { showTab(t.getAttribute("data-tab")); cls(navPop, "show", false); }, false);
 });
