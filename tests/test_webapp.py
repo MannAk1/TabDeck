@@ -170,6 +170,17 @@ class EmbedClientTest(unittest.TestCase):
         self.assertNotIn("pc.on ||", m.group(0))
         self.assertIn('addEventListener("click", function () { pcGo(id, n); }', m.group(0))
 
+    def test_go_to_unknown_pc_answers_err(self):
+        # un PC che la pagina di casa non conosce (o un passaggio gia' in corso) non resta muto: l'iframe mostra "non risponde"
+        m = re.search(r"function rmErr\(name\) \{.*?\n\}", self.js, re.S)
+        self.assertIn('typeof name === "string" && name ? name.slice(0, 40) : "PC"', m.group(0))
+        self.assertIn("}, RM.o)", m.group(0))                              # targetOrigin esplicito
+        self.assertIn("if (!pc) { rmErr(d.name); return; }", self.js)
+        self.assertIn("if (pcBusy) { rmErr(String(pc.name)); return; }", self.js)
+        self.assertRegex(self.js, r'parent\.postMessage\(\{td: "go", to: id, name: nm,')   # il nome da mostrare viaggia con il go
+        # il parente prova comunque il passaggio verso un PC grigio: risponde il server ("down")
+        self.assertNotIn("if (!pc.on) {", self.js)
+
     def test_remote_frame_is_sandboxed(self):
         self.assertIn('f.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-modals")', self.js)
         self.assertNotIn("allow-top-navigation", self.js)

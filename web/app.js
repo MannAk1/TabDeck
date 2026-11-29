@@ -2092,7 +2092,11 @@ function hideRemote(soft) {
 function pcGo(id, nm) {   /* tocco su un PC dell'elenco */
   if (!EMBED) { pcSwitch(id, nm); return; }
   pcClose(); status("", nm);
-  parent.postMessage({td: "go", to: id, tab: curTab, local: LOCAL}, EMBED);
+  parent.postMessage({td: "go", to: id, name: nm, tab: curTab, local: LOCAL}, EMBED);
+}
+/* all'iframe: "<nome> non risponde". Il nome e' solo da mostrare: stringa, al massimo 40 caratteri */
+function rmErr(name) {
+  if (RM) { RM.f.contentWindow.postMessage({td: "err", name: typeof name === "string" && name ? name.slice(0, 40) : "PC"}, RM.o); }
 }
 if (!EMBED) {
   /* messaggi dall'iframe: solo dalla sua finestra e dall'origine del biglietto; to = un PC del NOSTRO elenco */
@@ -2104,14 +2108,14 @@ if (!EMBED) {
     tab = typeof d.tab === "string" && TABS.indexOf(d.tab) >= 0 ? d.tab : null;
     if (d.td === "go" || d.td === "home") {
       pc = d.td === "home" ? PCS[0] : typeof d.to === "string" ? pcById(d.to) : null;
-      if (!pc) { return; }
+      if (!pc) { rmErr(d.name); return; }   /* un PC che questa pagina non conosce: lo dice l'iframe, non resta muto */
       if (pc.me) {   /* a casa: via l'iframe, opzioni e scheda di la' valgono qui */
         applyLocal(d.local); applyTab(tab); status("ok", "connesso"); hideRemote(true);
         if (LOCAL.fs === "off") { fsSet("off"); }
         return;
       }
       if (pc.id === RM.id) { return; }
-      if (!pc.on) { RM.f.contentWindow.postMessage({td: "err", name: String(pc.name)}, RM.o); return; }
+      if (pcBusy) { rmErr(String(pc.name)); return; }   /* un passaggio e' gia' in corso: non resta muto */
       pcSwitch(pc.id, String(pc.name), tab, cleanLocal(d.local));
     } else if (d.td === "reload") {   /* la pagina nell'iframe si ricaricherebbe: biglietto nuovo, stesso PC */
       pcSwitch(RM.id, RM.nm, tab, d.local ? cleanLocal(d.local) : null);
