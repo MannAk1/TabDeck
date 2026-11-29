@@ -303,8 +303,8 @@ class PeerRoutesTest(unittest.TestCase):
     def test_ticket_rejects_bad_fields(self):
         key = self.link()
         self.assertIsNone(self._ticket(key, ref="nope"))
-        self.assertIsNone(self._ticket(key, ip="10.0.0.5"))     # fuori dalla /28 di questo PC
-        self.assertIsNone(self._ticket(key, ip="127.0.0.15"))   # indirizzo broadcast
+        self.assertIsNone(self._ticket(key, ip="10.0.0.5"))     # fuori dalla rete di questo PC (127.0.0.0/24)
+        self.assertIsNone(self._ticket(key, ip="127.0.0.255"))  # indirizzo broadcast
         self.assertIsNone(self._ticket(key, ua=5))
         self.assertEqual(tabdeck.DEVICES.pending(), [])
         tabdeck.PEERS.set_trust(B_ID, True)
@@ -401,11 +401,74 @@ class PeerRoutesTest(unittest.TestCase):
         orig = http.client.HTTPConnection
         http.client.HTTPConnection = lambda *a, **k: calls.append(a) or orig(*a, **k)
         try:
-            for ip in ("8.8.8.8", "127.0.0.15", "127.0.0.0", "127.000.0.1", 5, None):
+            for ip in ("8.8.8.8", "127.0.1.5", "127.0.0.255", "127.0.0.0", "127.000.0.1", 5, None):
                 self.assertIsNone(tabdeck.peer_http(ip, tabdeck.PORT, "GET", "/hello"))
         finally:
             http.client.HTTPConnection = orig
         self.assertEqual(calls, [])
+
+    def test_peer_net_ok_follows_the_firewall_subnet(self):
+        # rete di casa (/24): l'altro PC puo' stare ovunque nella /24 di questo
+        self.assertTrue(tabdeck.peer_net_ok("192.168.1.50", "192.168.1.10"))
+        self.assertTrue(tabdeck.peer_net_ok("192.168.1.250", "192.168.1.10"))
+        self.assertFalse(tabdeck.peer_net_ok("192.168.2.50", "192.168.1.10"))
+        self.assertFalse(tabdeck.peer_net_ok("192.168.1.0", "192.168.1.10"))       # rete
+        self.assertFalse(tabdeck.peer_net_ok("192.168.1.255", "192.168.1.10"))     # broadcast
+        self.assertFalse(tabdeck.peer_net_ok("192.168.001.50", "192.168.1.10"))    # forma non normale
+        # hotspot: resta la /28
+        self.assertTrue(tabdeck.peer_net_ok("172.20.10.3", "172.20.10.2"))
+        self.assertFalse(tabdeck.peer_net_ok("172.20.10.20", "172.20.10.2"))
+        self.assertFalse(tabdeck.peer_net_ok("172.20.10.15", "172.20.10.2"))       # broadcast della /28
+        self.assertFalse(tabdeck.peer_net_ok("172.20.10.3", "non un indirizzo"))
+        self.assertFalse(tabdeck.peer_net_ok("172.20.10.3", "::1"))
+
+    def test_peer_http_target_check_uses_the_same_network(self):
+        orig, calls = tabdeck._my_ip, []
+        tabdeck._my_ip = lambda: "192.168.1.10"
+        orig_conn = http.client.HTTPConnection
+
+        def refuse(*a, **k):                                   # niente rete vera: si registra e si rifiuta
+            calls.append(a)
+            raise OSError("test")
+        http.client.HTTPConnection = refuse
+        try:
+            self.assertIsNone(tabdeck.peer_http("192.168.2.50", tabdeck.PORT, "GET", "/hello"))
+            self.assertEqual(calls, [])
+            with self.assertRaises(OSError):       # passa il controllo: si arriva a creare la connessione (rifiutata dal test)
+                tabdeck.peer_http("192.168.1.50", 9, "GET", "/hello")
+            self.assertEqual(len(calls), 1)
+        finally:
+            tabdeck._my_ip = orig
+            http.client.HTTPConnection = orig_conn
+
+    def test_probe_subnet_home_network(self):
+        asked, active, peak, lock = [], [0], [0], threading.Lock()
+
+        def fake(ip, port, method, path, body=None, key=None, peer_id=None, timeout=None, me_id=None):
+            with lock:
+                asked.append(ip)
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            time.sleep(0.005)
+            with lock:
+                active[0] -= 1
+            if ip == "192.168.1.50":
+                return {"app": "TabDeck", "id": B_ID, "name": "Laptop", "ver": "1.7.0", "proto": 1}
+            return None
+        tabdeck.PEER_HTTP = fake
+        found = tabdeck.probe_subnet("192.168.1.10")
+        self.assertEqual(len(asked), 253)                    # 254 host della /24, meno questo PC
+        self.assertEqual(len(set(asked)), 253)
+        self.assertNotIn("192.168.1.10", asked)
+        self.assertTrue(all(a.startswith("192.168.1.") for a in asked))
+        self.assertLessEqual(peak[0], 32)
+        self.assertEqual(tabdeck.PROBE_WORKERS, 32)
+        self.assertEqual([f["ip"] for f in found], ["192.168.1.50"])
+
+    def test_probe_subnet_bad_address(self):
+        tabdeck.PEER_HTTP = lambda *a, **k: self.fail("nessuna richiesta")
+        self.assertEqual(tabdeck.probe_subnet(None), [])
+        self.assertEqual(tabdeck.probe_subnet("::1"), [])
 
     def test_probe_subnet_feeds_seen(self):
         asked = []

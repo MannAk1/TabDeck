@@ -4769,15 +4769,25 @@ def _my_ip():
     return srv.server_address[0] if srv is not None else None
 
 
+def peer_network(my_ip):
+    """Rete in cui si cercano e si accettano gli altri PC: quella del controllo del firewall (firewall.subnet_for:
+    /28 sull'hotspot 172.20.10.x, /24 altrove). None se l'indirizzo di questo PC non e' valido."""
+    sub = firewall.subnet_for(my_ip) if isinstance(my_ip, str) else None
+    try:
+        return ipaddress.IPv4Network(sub) if sub else None
+    except ValueError:
+        return None
+
+
 def peer_net_ok(ip, my_ip=None):
-    """Indirizzo arrivato da fuori: IPv4 scritto in forma normale, dentro la /28 di questo PC (escluse rete e
-    broadcast). Si chiama solo chi passa questo controllo."""
+    """Indirizzo arrivato da fuori: IPv4 scritto in forma normale, dentro la rete di questo PC (peer_network; escluse
+    rete e broadcast). Si chiama solo chi passa questo controllo."""
     my_ip = my_ip or _my_ip()
-    if not isinstance(ip, str) or not isinstance(my_ip, str):
+    net = peer_network(my_ip)
+    if not isinstance(ip, str) or net is None:
         return False
     try:
         a = ipaddress.IPv4Address(ip)
-        net = ipaddress.IPv4Network(my_ip + "/28", strict=False)
     except ValueError:
         return False
     return str(a) == ip and a in net and a not in (net.network_address, net.broadcast_address)
@@ -4898,12 +4908,15 @@ def peer_http(ip, port, method, path, body=None, key=None, peer_id=None, timeout
 PEER_HTTP = peer_http      # i test la sostituiscono
 
 
+PROBE_WORKERS = 32     # richieste /hello in parallelo (una /24 ha 253 indirizzi: non 253 thread insieme)
+
+
 def probe_subnet(my_ip):
-    """Ricerca dei PC TabDeck: GET /hello sugli altri 13 indirizzi della /28 di questo PC, in parallelo.
+    """Ricerca dei PC TabDeck: GET /hello sugli altri indirizzi della rete di questo PC (peer_network: 13 sulla /28
+    dell'hotspot, 253 su una /24), in parallelo con al massimo PROBE_WORKERS richieste insieme.
     Ogni risposta valida va in PEERS.seen (un PC collegato con un IP nuovo diventa solo candidato)."""
-    try:
-        net = ipaddress.IPv4Network(my_ip + "/28", strict=False)
-    except (TypeError, ValueError):
+    net = peer_network(my_ip)
+    if net is None:
         return []
     hosts = [str(h) for h in net.hosts() if str(h) != my_ip]
     port, me = PORT, ME
@@ -4920,7 +4933,7 @@ def probe_subnet(my_ip):
         return {"id": r["id"], "name": name, "ip": ip, "port": port, "ver": ver}
     if not hosts:
         return []
-    with ThreadPoolExecutor(max_workers=len(hosts)) as ex:
+    with ThreadPoolExecutor(max_workers=min(len(hosts), PROBE_WORKERS)) as ex:
         return [x for x in ex.map(one, hosts) if x]
 
 

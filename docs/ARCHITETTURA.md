@@ -306,13 +306,16 @@ corpo <= 4 KB, risposta letta <= 64 KB.
 La ricerca (sotto) non e' autenticata. Un PC collegato visto a un IP diverso da quello salvato diventa solo **candidato**
 (`PeerStore.seen`); l'indirizzo cambia (`confirm_ip`) solo dopo un `GET /peer/status` firmato verso quel candidato la cui risposta
 e' firmata dal PC giusto (`verify_candidate`). Chi risponde a `/hello` con l'ID di un PC collegato non puo' spostare i passaggi.
-Si chiamano solo indirizzi dentro la /28 di questo PC, scritti in forma normale (`peer_net_ok`).
+Si chiamano solo indirizzi dentro la rete di questo PC, scritti in forma normale (`peer_net_ok`). La rete e' quella del controllo del
+firewall (`firewall.subnet_for`, via `peer_network`): /28 sull'hotspot (172.20.10.x), /24 altrove. Le rotte `/peer/*` accettano comunque
+solo chi passa `peer_ip_ok` (`ALLOWED_NETS`).
 
 ### Ricerca in rete (nessuna porta nuova)
-La rete dell'hotspot ha al massimo 14 host. Ogni 10 s con la finestra visibile (60 s altrimenti, `peer_tick` dal ciclo di
-`serve_loop`, in un thread a parte) `probe_subnet` fa `GET /hello` sugli altri 13 indirizzi della /28, in parallelo, con attesa di
-0,4 s (`PROBE_TIMEOUT`), sulla porta di TabDeck. Una risposta valida (`app`, `proto`, ID) va in `PeerStore.seen`. Un PC e'
-"acceso" (pallino verde, e voce attiva nell'elenco della pagina) se visto negli ultimi 60 s e non segnalato come scollegato;
+La rete dell'hotspot ha al massimo 14 host, una /24 di casa 254. Ogni 10 s con la finestra visibile (60 s altrimenti, `peer_tick` dal ciclo di
+`serve_loop`, in un thread a parte) `probe_subnet` fa `GET /hello` sugli altri indirizzi della rete (13 sulla /28, 253 sulla /24), in
+parallelo (al massimo `PROBE_WORKERS` = 32 richieste insieme), con attesa di 0,4 s (`PROBE_TIMEOUT`) per indirizzo, sulla porta di TabDeck. Una risposta valida (`app`, `proto`, ID) va in `PeerStore.seen`. Un PC e'
+"acceso" (pallino verde, e voce attiva nell'elenco della pagina) se visto negli ultimi 150 s (`PEER_ON_S`: con la finestra nascosta la
+ricerca gira ogni 60-63 s) e non segnalato come scollegato; la pagina riceve l'elenco al caricamento e a ogni `/state` (`pcs`);
 un PC non collegato sparisce dall'elenco dopo 3 minuti senza risposte. Niente broadcast UDP: nessuna regola in piu' sul firewall.
 
 ### Dispositivi, fiducia e biglietti
@@ -322,7 +325,7 @@ un PC non collegato sparisce dall'elenco dopo 3 minuti senza risposte. Niente br
   Per un dispositivo arrivato da B, A manda a B il `ref` che B gli aveva dato (`peer_ref`), cosi' B lo riconosce.
 - **`/switch`** (su A, con token e dispositivo gia' approvato): sceglie il PC, controlla `tab` (solo schede note) e `local` (`clean_local`),
   poi manda a B `POST /peer/ticket` `{ref, name, ua, ip, tab, local}` (`ip` e' quello del dispositivo visto da A).
-- **`/peer/ticket`** (su B): `ip` deve stare nella /28 di B; il nome passa da `safe_name`. Se B conosce gia' il dispositivo
+- **`/peer/ticket`** (su B): `ip` deve stare nella rete di B (`peer_net_ok`); il nome passa da `safe_name`. Se B conosce gia' il dispositivo
   o se il collegamento ha **fiducia accesa** -> `admit_via` (approvato, `via`/`ref` salvati); altrimenti -> `pend_via`: il
   dispositivo resta **in attesa con un codice** come uno nuovo e rimane tale **anche se l'approvazione di B e' spenta**
   (`_via_wait` in `devices.py`): la fiducia spenta e' una scelta di sicurezza e l'interruttore generale non la scavalca. Il
