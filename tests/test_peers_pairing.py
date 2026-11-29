@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import peers  # noqa: E402
@@ -309,10 +310,30 @@ class FlowTests(PairingBase):
         self.assertEqual(self.pb.on_hello_reply(reply), rev)
         self.assertIsNone(self.pb.on_hello_reply(dict(reply, nonce="00" * 16)))
 
+    def _fixed_randomness(self):
+        """Fixed random stream for peers' keypairs and nonces (SHA-256 in counter mode): the run is repeatable, so the
+        1-in-10^6 chance that two different codes coincide cannot turn into a CI failure. Nothing else changes."""
+        count = [0]
+
+        def token_bytes(n=32):
+            out = b""
+            while len(out) < n:
+                count[0] += 1
+                out += hashlib.sha256(b"td-mitm-test" + count[0].to_bytes(4, "big")).digest()
+            return out[:n]
+
+        def randbelow(n):
+            return int.from_bytes(token_bytes((n.bit_length() + 7) // 8 + 16), "big") % n
+        for name, fn in (("token_bytes", token_bytes), ("randbelow", randbelow)):
+            p = mock.patch.object(peers.secrets, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_mitm_cannot_grind_matching_codes(self):
         """M sits between A and B (e.g. it won the discovery race). It runs one honest-looking pairing with A
         (pretending to be B) and one with B (pretending to be A). It can compute SAS_A before talking to B, but
         must choose its reply to B before B reveals pubB/nonceB, and B accepts only its first reply."""
+        self._fixed_randomness()
         store_m = peers.PeerStore(os.path.join(self.dir, "m.json"), now=self.clock)
         m_as_b = peers.Pairing(store_m, ID_B, "Portatile", now=self.clock, port=PORT_B)
         m_as_a = peers.Pairing(store_m, ID_A, "Fisso", now=self.clock, port=PORT_A)
@@ -342,7 +363,7 @@ class FlowTests(PairingBase):
         self.assertEqual(m_as_a.on_reveal(rev_b, IP_B), {"ok": True})
         sas_b = self.pb.on_reveal_reply({"ok": True})
         self.assertEqual(sas_b, m_as_a.state()["sas"])
-        self.assertNotEqual(sas_a, sas_b)                    # equal only by a 1-in-10^6 chance
+        self.assertNotEqual(sas_a, sas_b)                    # with this fixed stream the two legs get different codes
 
     def test_refuse_before_key_not_counted(self):
         self.pa.open(ID_B)
