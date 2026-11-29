@@ -379,7 +379,7 @@ schermo intero su Android e riporterebbe le barre di Safari nell'app di iPhone. 
 - **Accesso senza cookie** (un cookie in un iframe di un altro sito non e' affidabile): la pagina riceve `TOKEN` e `DEVICE` nello script
   e li manda come `X-Token`/`X-Device` su ogni richiesta (lo faceva gia'). Cio' che non puo' mandare intestazioni: `/icon/*.svg` e'
   pubblico (vedi tabella), `/cover/` e `/appicon/` si caricano con XHR in un `blob:` (`URL.createObjectURL`), in tutti i modi.
-- **Protocollo `postMessage`** (oggetti semplici con `td`): dall'iframe a H `go` (`to`, `tab`, `local`), `home`, `reload`, `fs`, `alive`;
+- **Protocollo `postMessage`** (oggetti semplici con `td`): dall'iframe a H `go` (`to`, `tab`, `local` e `name`, solo da mostrare, al massimo 40 caratteri), `home`, `reload`, `fs`, `alive`;
   da H all'iframe `err` (`name`: "<nome> non risponde") e `sa` (zone sicure). H accetta un messaggio solo se `event.source` e'
   la finestra del **suo** iframe **e** `event.origin` e' l'origine del biglietto; `to` deve essere un PC del **suo** `PCS` (altrimenti
   risponde `err`), `tab` una scheda nota, `local` passa da `cleanLocal`. L'iframe accetta solo da `window.parent` con
@@ -393,7 +393,7 @@ schermo intero su Android e riporterebbe le barre di Safari nell'app di iPhone. 
   l'iframe e mostra "<nome> non risponde".
 - **`sandbox="allow-scripts allow-same-origin allow-forms allow-modals"`**: servono gli script, `localStorage`/XHR verso la propria
   origine (`allow-same-origin`, sicuro perche' l'origine incorniciata e' sempre diversa da quella di H), i moduli e `confirm()` per
-  Aggiorna/Ripristina (`allow-modals`, Ruling 13: una finestra di dialogo da un PC collegato e di cui ci si fida e' innocua).
+  Aggiorna/Ripristina (`allow-modals`: una finestra di dialogo da un PC collegato e di cui ci si fida e' innocua).
   **Non** ci sono `allow-top-navigation` ne' `allow-popups`: la pagina incorniciata non puo' portare il dispositivo altrove.
 - **Zone sicure (iPhone)**: l'iframe copre tutto lo schermo, quindi H gli passa le sue zone sicure (`env(safe-area-inset-*)`) in `#sa=t,r,b,l`
   nell'URL e con `{td:"sa", v:[t,r,b,l]}` alla rotazione; la pagina incorniciata le usa come `--sa-*` (valori numerici da 0 a 200, altrimenti ignorati).
