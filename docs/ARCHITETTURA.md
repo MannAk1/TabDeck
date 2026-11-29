@@ -131,7 +131,7 @@ della tastiera. Tutta la difesa serve a che **solo il tablet** abbia il token e 
 | Rete | Firewall di Windows: porta 8765 aperta **solo** alla rete dell'hotspot (/28, es. 172.20.10.0/28) e **solo** per il Python di TabDeck. TabDeck controlla la regola in sola lettura (§3c). | regole "TabDeck (TCP 8765, hotspot)" (pythonw.exe) e "TabDeck (TCP 8765, hotspot, console)" (python.exe); `firewall.py` |
 | Rete | Il server ascolta **solo sulla rete dell'hotspot** (`ALLOWED_NETS`); su altri Wi-Fi resta chiuso. | `main()` |
 | Accesso | Token casuale (`secrets.token_urlsafe(18)`, 24 caratteri) richiesto su **ogni** richiesta; confronto a tempo costante (`hmac.compare_digest`). | `Handler._token_ok` |
-| Accesso | Cookie `HttpOnly` + `SameSite=Strict`: altri siti aperti sul tablet non possono usarlo (per questo l'arrivo da un altro PC passa dalla pagina di rimbalzo, §3c). | `do_GET "/"` |
+| Accesso | Cookie `HttpOnly` + `SameSite=Strict`: altri siti aperti sul tablet non possono usarlo (per questo l'arrivo da un altro PC senza iframe passa dalla pagina di rimbalzo, §3c; dentro l'iframe non si usano cookie). | `do_GET "/"` |
 | Accesso | Approvazione dei nuovi dispositivi dal PC (codice di 4 cifre), con limiti contro chi avesse il link; "Nuovo link" invalida il token. | `devices.py`, `Handler._auth`, `gui.py` |
 | Comandi | Dalla rete si può attivare **solo** un id di pulsante esistente; i programmi partono come lista argv **senza shell**. | `/press`, `trigger` |
 | Comandi | App aggiunte dal tablet: solo programmi con una finestra **aperta ora** (percorso .exe esistente o AUMID dello Store validato con regex). | `open_specs`, `_spec_ok` |
@@ -139,8 +139,8 @@ della tastiera. Tutta la difesa serve a che **solo il tablet** abbia il token e 
 | Input | Corpo delle richieste limitato (1 KB, 8 KB per il testo); valori controllati (regex, liste ammesse, intervalli). | `do_POST` |
 | Pagina | Testo che viene da fuori (titoli finestre, nomi Discord, brani, nomi di PC e dispositivi) inserito **sempre** con `esc()` o `textContent`; mai codice dinamico (`eval`). | `web/app.js` |
 | Più PC | Rotte `/peer/*` senza token ma solo dalla rete dell'hotspot, abbinamento solo con Collega premuto su entrambi, messaggi e risposte firmati, ID dei dispositivi mai tra i PC (§3c). | `peers.py`, `Handler._peer` |
-| Pagina | Intestazioni: `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`; SVG serviti con CSP che blocca script. | `Handler._send`, `/icon/` |
-| File | Percorsi serviti solo da nomi validati (regex): niente `../`. | `/icon/`, `/appicon/`, `/cover/` |
+| Pagina | Intestazioni: `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`; SVG serviti con CSP che blocca script. `DENY` vale per **ogni** risposta **tranne** l'arrivo `?e=1` e la sua pagina d'attesa (§3c, "Cambio PC dentro la pagina"): quelle mandano `Content-Security-Policy: frame-ancestors <origine salvata del PC collegato che ha emesso il biglietto>` e nessun `Set-Cookie`, cosi' solo quel PC puo' metterle in un iframe. | `Handler._send(frame=...)`, `peer_origin` |
+| File | Percorsi serviti solo da nomi validati (regex): niente `../`. `/icon/<nome>.svg` e' **pubblico** (file statici senza segreti, come le icone della schermata Home: un `<img>` dentro l'iframe non puo' mandare `X-Token`), ma il nome e' validato e l'SVG esce con la CSP che blocca script. `/appicon/` e `/cover/` restano con token e si caricano via XHR (§3c). | `/icon/`, `/appicon/`, `/cover/` |
 | Log | Il token viene sostituito con `***`; il testo digitato non viene mai scritto. | `log_message`, `/type` |
 | Segreti | `data/` esclusa da git; i segreti Discord restano nel profilo utente. | `.gitignore` |
 | YouTube | Il server del player ascolta solo su `127.0.0.1:<porta+100>`, accetta solo `Host: localhost:<porta>` e un segreto casuale nell'URL della pagina (confronto a tempo costante): altri siti aperti nel browser del PC non possono comandarlo. Id video validati con regex; titoli tagliati a 200 caratteri. | `youtube.py` (`_Handler`), `Handler._yt` |
@@ -232,8 +232,9 @@ pubblicati non ci siano token, segreti Discord o percorsi personali, poi tag + p
 ## 3c. Più PC collegati (`peers.py`, `firewall.py`, sezione "ALTRI PC COLLEGATI" di `tabdeck.py`)
 
 Ogni PC fa girare il **suo** TabDeck (suo token, layout, sezioni, dispositivi). I PC si collegano a coppie con una chiave
-comune; cambiare PC = il browser naviga sull'altro PC con un biglietto monouso. Nessun comando passa da un PC all'altro
-e nessuna pagina mescola due origini.
+comune; cambiare PC = l'altro PC si apre in un `<iframe>` dentro la pagina di casa con un biglietto monouso (il dispositivo non
+lascia mai la pagina: Android resta a schermo intero, l'app di iPhone senza barre). Nessun comando passa da un PC all'altro
+e nessuna pagina mescola due origini (la pagina di casa e quella dell'altro PC sono documenti separati che si parlano solo con `postMessage`).
 
 ### File
 | File | Cosa |
@@ -244,7 +245,7 @@ e nessuna pagina mescola due origini.
 | `data/peers.json` | `{"peers": {id: {name, ip, port, key (hex), trust, added}}}`: PC collegati, **con la chiave**. Come tutta `data/` non viene mai servito ne' scritto nei log; scrittura atomica. |
 | `devices.py` | `via`/`ref`/`aliases` sui dispositivi, `find_via`, `admit_via`, `pend_via`, `add_alias`. |
 | `gui.py` | Colonna "Altri PC", Elenco/Schema, banner del firewall. La logica di disegno e' in funzioni pure (`peer_rows_view`, `schema_layout`, `schema_hit`, `firewall_text`). |
-| `web/app.js` | Quadrato PC, elenco, nome in barra, `LOCAL` esportato/importato. |
+| `web/app.js` | Quadrato PC, elenco (aggiornato a ogni `/state`), nome in barra, `LOCAL` esportato/importato, iframe `#remote` e messaggi. |
 
 ### Rotte
 | Rotta | Chi la chiama | Regole |
@@ -257,7 +258,8 @@ e nessuna pagina mescola due origini.
 | `POST /peer/ticket` | `/switch` dell'altro PC | Firmata; vedi sotto. |
 | `POST /peer/unlink` | Scollega dell'altro PC | Firmata; toglie il collegamento qui. |
 | `POST /switch` | la pagina (token + dispositivo approvato) | `{to, tab, local}` -> chiede il biglietto all'altro PC -> `{url}` oppure `{err:"down", name}`. L'URL vale solo se comincia con `http://<ip>:<porta>/?tk=` dell'indirizzo **salvato** di quel PC. |
-| `GET /?tk=<biglietto>[&h=1&d=<id>]` | il browser, arrivando dall'altro PC | Senza token. Vedi "Arrivo". |
+| `GET /?tk=<biglietto>&e=1` | l'iframe della pagina di casa | Senza token ne' cookie. Vedi "Cambio PC dentro la pagina (iframe)". |
+| `GET /?tk=<biglietto>[&h=1&d=<id>]` | il browser, arrivando dall'altro PC (navigazione) | Senza token. Vedi "Arrivo": ripiego raggiungibile da URL, la pagina non lo usa piu'. |
 
 Tutte le `/peer/*` e `/hello` valgono solo dalla rete dell'hotspot (`peer_ip_ok`), con `Host` controllato come ogni rotta,
 corpo <= 4 KB, risposta letta <= 64 KB.
@@ -331,7 +333,7 @@ un PC non collegato sparisce dall'elenco dopo 3 minuti senza risposte. Niente br
   (`_via_wait` in `devices.py`): la fiducia spenta e' una scelta di sicurezza e l'interruttore generale non la scavalca. Il
   biglietto (`Tickets.issue`: 32 esadecimali, **monouso, 30 s**, legato all'IP del dispositivo e alla sua *famiglia*
   `ua_name(ua)` -- non allo User-Agent intero, che Safari cambia da sito a sito) e' restituito come URL `http://<IP di B>:<porta>/?tk=...`.
-- **Arrivo** (`GET /?tk=` su B). Il cookie `td` e' `SameSite=Strict`, quindi arrivando da un altro sito il browser non manda i
+- **Arrivo** (`GET /?tk=` su B, senza `e=1`: il passaggio per navigazione, oggi solo ripiego da URL; la pagina aggiunge sempre `&e=1`). Il cookie `td` e' `SameSite=Strict`, quindi arrivando da un altro sito il browser non manda i
   cookie. Primo passaggio (senza `h=1`): `BOUNCE_HTML`, una pagina minima senza dati e senza token che **non consuma** il
   biglietto; legge l'ID salvato in `localStorage` e ricarica `/?tk=...&h=1&d=<id>` (ora i cookie ci sono). Secondo passaggio
   (`_arrive`): `Tickets.consume` (IP e famiglia devono tornare, il biglietto si brucia comunque). Se il browser presenta un ID
@@ -362,6 +364,46 @@ un PC non collegato sparisce dall'elenco dopo 3 minuti senza risposte. Niente br
   Disegno: `gui.schema_layout` restituisce solo forme (testabile senza Tk).
 - Finestra 1040x600 con tre colonne: QR, **Altri PC**, Dispositivi. "Altri PC" (`peer_rows_view`): Collega / Approva / Rifiuta / Annulla /
   Scollega / Rinomina, casella fiducia, codice in grande con conto alla rovescia. Le azioni di rete partono in thread (`_pair_thread`).
+
+### Cambio PC dentro la pagina (iframe)
+Il dispositivo non lascia mai la pagina del PC da cui ha aperto TabDeck (H, "casa"): navigare su un altro PC farebbe perdere lo
+schermo intero su Android e riporterebbe le barre di Safari nell'app di iPhone. Quindi H mostra l'altro PC (P) in un
+`<iframe id="remote">` a tutto schermo sopra la propria pagina, che resta viva sotto.
+- **Biglietto `?tk=<tk>&e=1`**: la pagina di H chiama il suo `POST /switch` come sempre e usa l'URL ricevuto con `&e=1` in piu'.
+  Su P il biglietto (`Tickets.issue(..., peer=)`) registra **quale PC collegato l'ha emesso**; se quel PC non e' piu' collegato
+  il biglietto non vale.
+- **Origine dal PEERS, mai dall'URL**: P ricava l'unica origine autorizzata a incorniciare la pagina (`peer_origin`) dalla **voce
+  salvata** dell'emittente (`http://<ip salvato>:<porta>`) e la manda come `Content-Security-Policy: frame-ancestors <origine>`
+  al posto di `X-Frame-Options: DENY`, **senza `Set-Cookie`**. Un `o=`/`origin=` nell'URL non conta (c'e' il test). La stessa
+  origine e' iniettata nella pagina come `EMBED`; `EMBED` vuoto = pagina normale, non incorniciata.
+- **Accesso senza cookie** (un cookie in un iframe di un altro sito non e' affidabile): la pagina riceve `TOKEN` e `DEVICE` nello script
+  e li manda come `X-Token`/`X-Device` su ogni richiesta (lo faceva gia'). Cio' che non puo' mandare intestazioni: `/icon/*.svg` e'
+  pubblico (vedi tabella), `/cover/` e `/appicon/` si caricano con XHR in un `blob:` (`URL.createObjectURL`), in tutti i modi.
+- **Protocollo `postMessage`** (oggetti semplici con `td`): dall'iframe a H `go` (`to`, `tab`, `local`), `home`, `reload`, `fs`, `alive`;
+  da H all'iframe `err` (`name`: "<nome> non risponde") e `sa` (zone sicure). H accetta un messaggio solo se `event.source` e'
+  la finestra del **suo** iframe **e** `event.origin` e' l'origine del biglietto; `to` deve essere un PC del **suo** `PCS` (altrimenti
+  risponde `err`), `tab` una scheda nota, `local` passa da `cleanLocal`. L'iframe accetta solo da `window.parent` con
+  `event.origin === EMBED`. Ogni invio ha un `targetOrigin` esplicito (mai `"*"`). Ogni passaggio successivo lo decide H (i
+  biglietti li chiede sempre H, dove il dispositivo e' approvato direttamente): `go` verso H stesso chiude l'iframe e applica
+  scheda e opzioni; verso un altro PC e' un nuovo `/switch` di H.
+- **Niente ricaricamenti nell'iframe**: ogni `location.reload()` passa da `reloadPage()`; incorniciata manda `{td:"reload"}` e H ripete
+  il passaggio con un biglietto nuovo. Lo schermo intero lo cambia solo H (`{td:"fs"}`): la pagina incorniciata non chiama mai
+  `requestFullscreen`.
+- **Guardiano da 10 s**: l'iframe manda `{td:"alive"}` ogni 3 s finche' P risponde; senza messaggi per 10 s (a schermo acceso) H toglie
+  l'iframe e mostra "<nome> non risponde".
+- **`sandbox="allow-scripts allow-same-origin allow-forms allow-modals"`**: servono gli script, `localStorage`/XHR verso la propria
+  origine (`allow-same-origin`, sicuro perche' l'origine incorniciata e' sempre diversa da quella di H), i moduli e `confirm()` per
+  Aggiorna/Ripristina (`allow-modals`, Ruling 13: una finestra di dialogo da un PC collegato e di cui ci si fida e' innocua).
+  **Non** ci sono `allow-top-navigation` ne' `allow-popups`: la pagina incorniciata non puo' portare il dispositivo altrove.
+- **Zone sicure (iPhone)**: l'iframe copre tutto lo schermo, quindi H gli passa le sue zone sicure (`env(safe-area-inset-*)`) in `#sa=t,r,b,l`
+  nell'URL e con `{td:"sa", v:[t,r,b,l]}` alla rotazione; la pagina incorniciata le usa come `--sa-*` (valori numerici da 0 a 200, altrimenti ignorati).
+- **Elenco PC sempre vivo**: la pagina non si ricarica mai, quindi `/state` porta anche `pcs` (stesso elenco del caricamento); quadrato,
+  nome e menu si rifanno sul posto. Una riga grigia (spento) resta grigia ma un tocco prova comunque il passaggio: il server risponde
+  `{err:"down"}` in fretta.
+- **Ripiego**: l'arrivo per navigazione (senza `e=1`: pagina di rimbalzo, `h=1`/`d=`, `_merge_home`, vedi "Arrivo") resta raggiungibile da URL e
+  coperto dai test, ma la pagina non lo usa piu'.
+- Costo accettato: se H e' spento il dispositivo deve riaprire TabDeck dall'altro PC; un dispositivo usato anche direttamente su P puo'
+  comparire due volte li' (id diretto e id `via`).
 
 ### Firewall (controllo in sola lettura)
 - `firewall.read_rules()` lancia PowerShell con **soli** comandi `Get-*` (`Get-NetFirewallRule -DisplayName 'TabDeck*'` e i filtri), timeout 15 s;

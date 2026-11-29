@@ -69,8 +69,8 @@ lo invalida (i dispositivi già approvati restano collegati).
 
 Se hai due computer (es. PC e portatile) sulla stessa rete, o sullo stesso hotspot del telefono, puoi installare
 TabDeck su entrambi e **scegliere dal telefono o dal tablet quale PC comandare**, senza tenere due app aperte.
-Ogni PC resta indipendente (suoi pulsanti, sue impostazioni, suo QR): quando passi da uno all'altro la pagina si
-riapre sull'altro PC con la stessa sezione e le stesse opzioni del dispositivo (tastiera, touchpad...).
+Ogni PC resta indipendente (suoi pulsanti, sue impostazioni, suo QR): quando passi da uno all'altro l'altro PC si apre
+dentro la stessa pagina, con la stessa sezione e le stesse opzioni del dispositivo (tastiera, touchpad...).
 
 **Collegare due PC** (una volta sola; serve TabDeck aggiornato su tutti e due, accesi sulla stessa rete):
 
@@ -83,8 +83,9 @@ riapre sull'altro PC con la stessa sezione e le stesse opzioni del dispositivo (
 
 **Cambiare PC**: sul telefono compare un quadrato **PC** con l'iniziale del PC attuale (e sul tablet il nome
 accanto alla batteria). Un tocco apre l'elenco: pallino verde = raggiungibile, grigio = spento; tocca l'altro PC e
-in un paio di secondi sei lì. Se non risponde vedi "*nome* non risponde" e resti dove sei. L'icona sulla Home resta
-legata al PC da cui l'hai creata. Il nome di questo PC si cambia con **Rinomina** nella finestra.
+in un paio di secondi sei lì, senza lasciare la pagina (lo schermo intero e l'app sulla Home restano). Se non
+risponde vedi "*nome* non risponde" e resti dove sei. L'icona sulla Home resta legata al PC da cui l'hai creata.
+Il nome di questo PC si cambia con **Rinomina** nella finestra.
 
 **Primo arrivo**: la prima volta che un dispositivo arriva su un PC deve essere approvato lì, con il codice di 4 cifre
 e **Approva** nella finestra, come un telefono nuovo; poi viene ricordato e i passaggi successivi sono immediati.
