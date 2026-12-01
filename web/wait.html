@@ -11,31 +11,57 @@ h1{font-size:18px;font-weight:600;margin:0 0 18px;color:#9aa4b2;letter-spacing:.
 .code{font-size:64px;font-weight:700;letter-spacing:.18em;margin:0 0 18px;color:#ffd166}
 p{font-size:16px;line-height:1.45;margin:0;color:#c9d0da}
 .locked .code,.refused .code{color:#ef476f;font-size:40px}
+#back{display:none;margin:26px auto 0;padding:12px 22px;font:inherit;font-size:16px;color:#e6e9ee;background:#1b222b;
+ border:1px solid #3a4452;border-radius:8px}
 </style></head>
 <body class="__STATE__"><div class="box">
 <h1>TabDeck</h1>
 <div class="code" id="code">__CODE__</div>
 <p>__MSG__</p>
+<button id="back" type="button">Torna indietro</button>
 </div>
 <script>
 (function () {
   var TOKEN = "__TOKEN__", STATE = "__STATE__", SAVED = "";
+  /* EMBED: origine del PC di casa se questa pagina e' nel suo iframe; DEVICE: ID dato dal server (niente cookie) */
+  var EMBED = __EMBED__, DEVICE = __DEVICE__;
+  /* dentro l'iframe niente ricaricamenti: il PC di casa ripete il passaggio (biglietto nuovo) */
+  function reloadPage() {
+    if (EMBED) { parent.postMessage({td: "reload"}, EMBED); } else { location.reload(); }
+  }
   /* ID salvato nel browser (es. app dalla schermata Home di iOS senza cookie): se e' gia' approvato, il server
      rimette il cookie e la pagina si ricarica senza chiedere di nuovo l'approvazione */
   try { SAVED = localStorage.getItem("tdd") || ""; } catch (e) {}
-  if (STATE !== "pending" && !SAVED) { setTimeout(function () { location.reload(); }, 60000); return; }
+  /* nell'iframe: "sono vivo" ogni 3 s finche' questo PC risponde (il PC di casa toglie l'iframe dopo 10 s di silenzio) */
+  var lastOk = Date.now();
+  /* nell'iframe: si torna alla pagina di casa col bottone (anche mentre si aspetta l'approvazione) o, se rifiutato,
+     da soli dopo 6 s (il tempo di leggere) */
+  function goHome() { parent.postMessage({td: "home"}, EMBED); }
+  if (EMBED) {
+    var aliveTick = function () { if (Date.now() - lastOk < 8000) { parent.postMessage({td: "alive"}, EMBED); } };
+    aliveTick(); setInterval(aliveTick, 3000);
+    var back = document.getElementById("back");
+    back.style.display = "block";
+    back.addEventListener("click", goHome, false);
+  }
+  if (STATE !== "pending" && !(DEVICE || SAVED)) {
+    if (EMBED) { setTimeout(goHome, 6000); } else { setTimeout(reloadPage, 60000); }
+    return;
+  }
   function poll() {
     var x = new XMLHttpRequest();
     x.open("GET", "/devstate?_=" + Date.now(), true);
     x.setRequestHeader("X-Token", TOKEN);
-    if (SAVED) { x.setRequestHeader("X-Device", SAVED); }
+    if (DEVICE || SAVED) { x.setRequestHeader("X-Device", DEVICE || SAVED); }
     x.timeout = 4000;
     x.onreadystatechange = function () {
       if (x.readyState !== 4) { return; }
       var s = null;
       try { s = JSON.parse(x.responseText); } catch (e) {}
-      if (s && s.state === "ok") { location.reload(); return; }
-      if (s && s.state !== "pending") { setTimeout(function () { location.reload(); }, 60000); return; }   /* rifiutato: niente raffiche */
+      if (s) { lastOk = Date.now(); }
+      if (s && s.state === "ok") { reloadPage(); return; }
+      if (s && s.state !== "pending" && EMBED) { setTimeout(goHome, 6000); return; }   /* rifiutato: si torna a casa */
+      if (s && s.state !== "pending") { setTimeout(reloadPage, 60000); return; }   /* rifiutato: niente raffiche */
       if (s && s.code) { document.getElementById("code").textContent = s.code; }
       setTimeout(poll, 2000);
     };

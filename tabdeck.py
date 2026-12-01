@@ -307,7 +307,7 @@ NAV = [
 FAN_TABS = [t for t, _n, _d, _i in NAV if t not in ("grid", "mix", "pad")]
 FAN_SHORT = {"hd2": "HD2"}
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 # Valori predefiniti (quelli del PC originale); data\config.json, scritto dall'installer, li sostituisce.
 PORT = 8765
 # Reti su cui TabDeck accetta di ascoltare (prefisso dell'indirizzo del PC). 172.20.10.x = hotspot dell'iPhone.
@@ -362,12 +362,16 @@ ICONS = {
 import collections
 import ctypes
 import devices
+import firewall
+import peers
 import storico
 import youtube
 import difflib
 import hashlib
 import hmac
 import html
+import http.client
+import ipaddress
 import json
 import re
 import secrets
@@ -379,6 +383,7 @@ import sys
 import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.request
@@ -395,7 +400,7 @@ for _d in (DATA_DIR, CACHE_DIR):
     os.makedirs(_d, exist_ok=True)
 TOKEN_FILE = os.path.join(DATA_DIR, "token.txt")
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
-_NET_RE = re.compile(r"^\d{1,3}\.(\d{1,3}\.){0,2}$")
+_NET_RE = re.compile(r"^\d{1,3}\.(\d{1,3}\.){0,2}\Z")
 
 
 def load_config(path):
@@ -423,7 +428,7 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 SETTINGS_CHOICES = {"input": ("wasd", "arrows"), "pos": ("left", "right", "top", "bottom"), "pad": ("med", "slow", "fast"), "remap": ("off", "on"),
                     "theme": ("hd", "notte", "discord", "term", "rosso", "oled"), "updchk": ("on", "off")}   # remap: beta, spento di default
 ICON_DIR = os.path.join(ASSETS_DIR, "hd2_icons")
-ICON_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+ICON_RE = re.compile(r"^[a-z0-9_]{1,40}\Z")
 LOADOUT_MAX = 4
 COOLDOWN_FILE = os.path.join(DATA_DIR, "hd2_cooldowns.json")
 SYNC_DEBUG_DIR = os.path.join(CACHE_DIR, "hd2_sync_debug")
@@ -501,7 +506,7 @@ KEY_PRETTY = {"CTRL": "Ctrl", "SHIFT": "Shift", "ALT": "Alt", "WIN": "Win", "ESC
 
 def key_spec_ok(k):
     """Scorciatoia valida: nome 1-24 caratteri, modificatori (una volta ciascuno) e poi un solo tasto."""
-    if not isinstance(k, dict) or not re.match(r"^k_[0-9a-f]{8}$", str(k.get("id", ""))):
+    if not isinstance(k, dict) or not re.match(r"^k_[0-9a-f]{8}\Z", str(k.get("id", ""))):
         return False
     label, keys = str(k.get("label", "")).strip(), k.get("keys")
     if not 1 <= len(label) <= 24 or not isinstance(keys, list) or not 1 <= len(keys) <= 5:
@@ -542,7 +547,7 @@ def _exe_label(path):
     return n[:1].upper() + n[1:]
 
 
-AUMID_RE = re.compile(r"^[\w.\-]+![\w.\-]+$")
+AUMID_RE = re.compile(r"^[\w.\-]+![\w.\-]+\Z")
 
 
 def _spec_ok(spec):
@@ -3362,6 +3367,11 @@ def load_token():
 
 DEVICES = None   # devices.DeviceStore, creato in main() (None = nessun controllo dei dispositivi, es. nei test vecchi)
 SERVER = None    # server HTTP in ascolto (per cambiare il token al volo)
+# Altri PC collegati, creati in main() (None = rotte /peer/* spente, es. nei test vecchi)
+ME = None        # identita' di questo PC {"id", "name"} (data/pc.json)
+PEERS = None     # peers.PeerStore (data/peers.json)
+PAIR = None      # peers.Pairing: il collegamento in corso
+TICKETS = None   # peers.Tickets: biglietti di passaggio per i dispositivi in arrivo
 
 
 def rotate_token():
@@ -3426,7 +3436,8 @@ def available_icons():
         return set()
 
 
-ICON_IMG = ('<img src="/appicon/%s.png" alt="" onload="this.previousSibling.style.visibility=\'hidden\'" '
+# senza src: la pagina la carica con XHR (X-Token/X-Device; nell'iframe di un altro PC niente cookie)
+ICON_IMG = ('<img data-ai="%s" alt="" onload="this.previousSibling.style.visibility=\'hidden\'" '
             'onerror="this.parentNode.removeChild(this)">')
 
 
@@ -3508,7 +3519,7 @@ UPD_LOCK = threading.Lock()
 
 
 def parse_version(s):
-    m = re.match(r"^v?(\d{1,4})\.(\d{1,4})\.(\d{1,4})$", s or "")
+    m = re.match(r"^v?(\d{1,4})\.(\d{1,4})\.(\d{1,4})\Z", s or "")
     return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
 
 
@@ -3721,18 +3732,56 @@ def render_pair(host, token):
             .replace("__VERSION__", html.escape(VERSION)))
 
 
-def render_wait(token, state, code):
-    """Pagina per un dispositivo non ancora approvato (o rifiutato / richieste sospese)."""
+def render_wait(token, state, code, embed="", device=""):
+    """Pagina per un dispositivo non ancora approvato (o rifiutato / richieste sospese). embed: origine del PC di
+    casa che la mostra nel suo iframe (o ""); device: ID che la pagina manda in X-Device (nell'iframe niente cookie)."""
     with open(os.path.join(WEB_DIR, "wait.html"), encoding="utf-8") as f:
         page = f.read()
     msg = {"pending": "Approva questo dispositivo dalla finestra di TabDeck sul PC.<br>Controlla che il codice sia lo stesso.",
            "refused": "Richiesta rifiutata dal PC. Riprova tra qualche minuto.",
            "locked": "Troppe richieste rifiutate: nuove richieste sospese per un po'."}.get(state, "")
     return (page.replace("__CODE__", html.escape(code or "----")).replace("__MSG__", msg)
-            .replace("__STATE__", state).replace("__TOKEN__", token))
+            .replace("__STATE__", state).replace("__TOKEN__", token)
+            .replace("__EMBED__", js_json(embed or "")).replace("__DEVICE__", js_json(device or "")))
 
 
-def render_page(token, device=""):
+def js_json(obj):
+    """JSON da mettere dentro <script>: < > & e i separatori di riga U+2028/U+2029 scritti come \\uXXXX, cosi' un
+    nome arrivato da fuori (es. "</script>") non chiude lo script e non diventa HTML."""
+    return (json.dumps(obj, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+            .replace("&", "\\u0026").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+
+
+PEER_ON_S = 150    # un PC collegato e' "acceso" se la ricerca in rete l'ha visto negli ultimi 150 s (con la finestra nascosta
+                   # la ricerca gira ogni 60-63 s: 150 non lo da' spento tra due sondaggi)
+
+
+def peers_online(store):
+    """ID dei PC visti in rete negli ultimi PEER_ON_S secondi (e non segnalati come scollegati dall'altra parte)."""
+    t = store.now()
+    return {d["id"] for d in store.discovered() if t - d["last"] <= PEER_ON_S} - PEER_UNLINKED
+
+
+def pcs_list():
+    """PC per la pagina: questo per primo ("me"), poi quelli collegati con on = visto di recente e non scollegato
+    dall'altra parte. Niente indirizzi ne' chiavi."""
+    me, store = ME, PEERS
+    if me is None:
+        return []
+    out = [{"id": me["id"], "name": peers.safe_name(me["name"]) or "PC", "me": True, "on": True}]
+    if store is not None:
+        on = peers_online(store)
+        for p in store.peers():
+            out.append({"id": p["id"], "name": peers.safe_name(p["name"]) or "PC", "on": p["id"] in on})
+    return out
+
+
+_PEER_SLOTS_RE = re.compile(r"__(PCS|PCNAME|LOCALIN|EMBED|LOCALOK)__")
+
+
+def render_page(token, device="", localin=None, embed=""):
+    """localin: opzioni del dispositivo (e scheda da aprire) arrivate con un biglietto da un altro PC, o None.
+    embed: origine del PC di casa quando la pagina va nel suo iframe (arrivo con ?e=1), altrimenti ""."""
     general, pops = render_general()
     icons = available_icons()
     strats, jump = [], []
@@ -3752,7 +3801,7 @@ def render_page(token, device=""):
     page = re.sub(r"__SVG_([a-z_]+)__", lambda m: svg(m.group(1)), page_template())
     page = page.replace("__PADKEYS__", "".join('<div class="kk%s" data-k="%s">%s</div>' % (" ar" if k in ("UP", "DOWN", "LEFT", "RIGHT") else "", k, lab)
                                                 for k, lab in PAD_KEYS))
-    return (page.replace("__BUTTONS__", general).replace("__POPS__", pops).replace("__STRATS__", "".join(strats))
+    page = (page.replace("__BUTTONS__", general).replace("__POPS__", pops).replace("__STRATS__", "".join(strats))
             .replace("__JUMP__", "".join(jump))
             .replace("__FULLICON__", svg("full")).replace("__GEARICON__", svg("cog")).replace("__NAVICON__", svg("grid"))
             .replace("__KEYGRID__", "".join('<div data-k="%s">%s</div>' % (k, html.escape(KEY_PRETTY.get(k, k))) for k in KEY_CHOICES))
@@ -3773,6 +3822,10 @@ def render_page(token, device=""):
             .replace("__LOADOUT__", json.dumps(load_loadout())).replace("__DEVICE__", device)
             .replace("__APPR__", "true" if DEVICES is not None and DEVICES.require else "false")
             .replace("__TOKEN__", token))
+    # per ultimi e in un solo passaggio: i nomi arrivati da un altro PC non vengono riletti come segnaposto
+    slots = {"PCS": js_json(pcs_list()), "PCNAME": js_json(peers.safe_name(ME["name"]) if ME else ""),
+             "LOCALIN": js_json(localin), "EMBED": js_json(embed or ""), "LOCALOK": js_json(LOCAL_OK)}
+    return _PEER_SLOTS_RE.sub(lambda m: slots[m.group(1)], page)
 
 
 # ---------------------------------------------------------------------------
@@ -3782,7 +3835,8 @@ def render_page(token, device=""):
 #      o cookie "td" (ricaricamenti); confronto a tempo costante. Senza token: 403 e basta.
 #   2. do_POST: solo percorsi in lista, corpo limitato (1 KB / 8 KB per il testo), poi ogni endpoint
 #      valida i suoi valori (liste ammesse, regex sugli id, intervalli numerici).
-#   3. _send: intestazioni anti-cache/sniffing/iframe/referrer su tutte le risposte.
+#   3. _send: intestazioni anti-cache/sniffing/iframe/referrer su tutte le risposte (iframe: solo l'arrivo con
+#      ?e=1 si lascia incorniciare, e solo dal PC collegato che ha chiesto il biglietto).
 #   4. log_message: niente token e niente testo digitato nei log.
 # Prestazioni: keep-alive (HTTP/1.1) per non aprire una connessione TCP a ogni tocco; risposte JSON
 # piccole; le richieste frequenti riuscite non vengono scritte nel log.
@@ -3793,18 +3847,24 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # keep-alive: niente nuova connessione TCP a ogni tocco
     timeout = 30                   # chiude le connessioni inattive
 
-    def _send(self, code, body, ctype="text/plain; charset=utf-8", headers=None):
+    def _send(self, code, body, ctype="text/plain; charset=utf-8", headers=None, frame=None):
+        """frame: origine (da PEERS) che puo' mostrare la risposta in un iframe -> CSP frame-ancestors al posto di
+        X-Frame-Options: DENY. None = nessuno."""
         data = body if isinstance(body, bytes) else body.encode("utf-8")
         hdrs = {"Cache-Control": "no-store"}
         if code >= 400:  # il corpo della richiesta potrebbe non essere stato letto: chiudi
             hdrs["Connection"] = "close"
             self.close_connection = True
         hdrs.update(headers or {})
+        if frame is not None:
+            csp = hdrs.get("Content-Security-Policy")
+            hdrs["Content-Security-Policy"] = (csp + "; " if csp else "") + "frame-ancestors " + frame
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
+        if frame is None:
+            self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")   # l'indirizzo della pagina non va mai ad altri siti (es. CDN di Discord)
         for k, v in hdrs.items():
             for one in (v if isinstance(v, list) else [v]):   # lista = piu' intestazioni uguali (Set-Cookie)
@@ -3861,10 +3921,96 @@ class Handler(BaseHTTPRequestHandler):
     def _host_ok(self):
         return host_ok(self.headers.get("Host"), *self.server.server_address[:2])
 
+    def _send_page(self, dev, localin=None):
+        # cookie: dopo aver tolto il token dall'URL, un ricaricamento della pagina funziona ancora
+        cookies = ["td=%s; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict" % self.server.token]
+        if dev:
+            cookies.append(self._dev_cookie(dev))
+        return self._send(200, render_page(self.server.token, dev or "", localin), "text/html; charset=utf-8",
+                          {"Set-Cookie": cookies})
+
+    def _arrive(self, tk, saved="", embed=False):
+        """GET /?tk=: dispositivo mandato qui da un altro PC. Biglietto valido (una volta, stesso IP e famiglia) ->
+        pagina (approvato) o pagina d'attesa col codice, e True; False (niente risposta) se il biglietto non vale.
+        Ritorno a casa: se il browser ha gia' un ID approvato qui (cookie/X-Device, o saved = localStorage passato
+        dalla pagina di rimbalzo) diverso da quello del biglietto, si resta quello e (via, ref) gli diventa alias.
+        La pagina d'attesa qui non riceve il token: chi arriva da un altro PC entra solo se approvato.
+        embed (?e=1, la pagina va nell'iframe del PC di casa): niente ritorno a casa e niente cookie; la risposta si
+        lascia incorniciare solo dall'origine del PC che ha chiesto il biglietto, presa da PEERS (mai dall'URL).
+        Biglietto senza PC collegato -> non vale."""
+        store, tickets = DEVICES, TICKETS
+        if store is None or tickets is None or not _TK_RE.match(tk):
+            return False
+        ip, ua = self.client_address[0], self.headers.get("User-Agent") or ""
+        t = tickets.consume(tk, ip, ua)
+        if t is None:
+            return False
+        frame = None
+        if embed:
+            frame = peer_origin(PEERS, t.get("peer"))
+            if frame is None:
+                return False
+        dev = t["dev"]
+        home = None if embed else next((h for h in (self._dev_id(), saved) if h != dev and store.is_approved(h)), None)
+        if home:
+            _merge_home(store, home, dev)
+            dev = home
+        localin = clean_local(t["local"])
+        if t["tab"] in [n for n, _n, _d, _i in NAV]:
+            localin["tab"] = t["tab"]
+        if store.is_approved(dev):
+            st, dev = store.access(dev, ip, ua)
+            if st == "ok":
+                if embed:
+                    self._send(200, render_page(self.server.token, dev, localin, embed=frame),
+                               "text/html; charset=utf-8", frame=frame)
+                else:
+                    self._send_page(dev, localin)
+                return True
+        else:      # mai access() qui: con l'approvazione spenta registrerebbe come approvato chi e' in attesa
+            st = "pending" if store.code_of(dev) else ("locked" if store.locked_until > store.now() else "refused")
+        code = store.code_of(dev) if st == "pending" else None
+        if embed:
+            self._send(200 if st == "pending" else 403, render_wait("", st, code, embed=frame, device=dev),
+                       "text/html; charset=utf-8", frame=frame)
+        else:
+            self._send(200 if st == "pending" else 403, render_wait("", st, code),
+                       "text/html; charset=utf-8", {"Set-Cookie": self._dev_cookie(dev)})
+        return True
+
+    def _switch(self, form, dev):
+        """POST /switch: chiede all'altro PC un biglietto per questo dispositivo (approvato qui). -> {"url"} oppure
+        {"err": "down", "name"} se non risponde. L'URL vale solo se punta all'indirizzo salvato di quel PC."""
+        store, pstore = DEVICES, PEERS
+        f = lambda k: (form.get(k) or [""])[0]
+        to = f("to")
+        p = pstore.get(to) if pstore is not None and peers.valid_id(to) else None
+        if p is None or store is None or not store.is_approved(dev):
+            return self._send(403, "403 Forbidden")
+        tab, raw = f("tab"), f("local")
+        if tab and tab not in [n for n, _n, _d, _i in NAV]:
+            return self._send(400, "scheda non valida")
+        local = {}
+        if raw:
+            obj = _json_dict(raw.encode("utf-8"))
+            if obj is None:
+                return self._send(400, "opzioni non valide")
+            local = clean_local(obj)
+        r = peer_ticket(to, dev, self.client_address[0], self.headers.get("User-Agent") or "", tab or None, local)
+        url = r.get("url") if isinstance(r, dict) else None
+        prefix = "http://%s:%d/?tk=" % (p["ip"], p["port"])
+        if not (isinstance(url, str) and url.startswith(prefix) and _TK_RE.match(url[len(prefix):])):
+            self.log_message("passaggio a %s: non risponde", p["name"])
+            return self._send(200, json.dumps({"err": "down", "name": p["name"]}), "application/json")
+        self.log_message("passaggio a %s", p["name"])
+        return self._send(200, json.dumps({"url": url}), "application/json")
+
     def do_GET(self):
         if not self._host_ok():
             return self._send(403, "403 Forbidden")
         u = urlparse(self.path)
+        if u.path == "/hello" or u.path.startswith("/peer/"):
+            return self._peer("GET", u)
         q = parse_qs(u.query)
         if u.path in ("/apple-touch-icon.png", "/icon-512.png"):   # icona per la schermata Home: pubblica, niente segreti
             try:
@@ -3872,11 +4018,41 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(), "image/png", {"Cache-Control": "public, max-age=86400"})
             except OSError:
                 return self._send(404, "404")
+        if u.path.startswith("/icon/") and u.path.endswith(".svg"):
+            # icone degli stratagemmi: file statici senza segreti, pubbliche (l'iframe di ?e=1 non ha cookie)
+            name = u.path[len("/icon/"):-len(".svg")]
+            path = os.path.join(ICON_DIR, name + ".svg")
+            if ICON_RE.match(name) and os.path.isfile(path):
+                with open(path, "rb") as f:
+                    return self._send(200, f.read(), "image/svg+xml", {
+                        "Cache-Control": "private, max-age=86400",
+                        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
+            return self._send(404, "404")
         if u.path == "/pair":   # abbinamento del telefono: niente token, ma SOLO da questo PC
             bound = self.server.server_address[0]
             if not pair_allowed(self.client_address[0], bound):
                 return self._send(403, "403 Forbidden")
             return self._send(200, render_pair(bound, self.server.token), "text/html; charset=utf-8")
+        if u.path == "/" and "tk" in q:   # arrivo da un altro PC con un biglietto (niente token)
+            tk = (q.get("tk") or [""])[0]
+            if (q.get("e") or [""])[0] == "1":
+                # dentro l'iframe del PC di casa: niente rimbalzo (i cookie non arriverebbero comunque)
+                if self._arrive(tk, embed=True):
+                    return
+            elif _TK_RE.match(tk) and (q.get("h") or [""])[0] != "1":
+                # primo passaggio: navigazione da un altro sito, i cookie SameSite=Strict non arrivano. Una pagina
+                # minima (niente dati, niente token, biglietto NON usato) ricarica da qui con h=1: ora i cookie ci
+                # sono, e l'ID salvato nel browser va in d= (prova del ritorno a casa)
+                return self._send(200, BOUNCE_HTML % tk, "text/html; charset=utf-8")
+            elif self._arrive(tk, (q.get("d") or [""])[0]):
+                return
+            # biglietto scaduto, gia' usato o d'altri: come un token sbagliato (un ID approvato entra lo stesso)
+        if u.path == "/devstate" and DEVICES is not None:
+            # pagina d'attesa di chi e' arrivato da un altro PC senza fiducia: non ha il token, l'ID basta (solo
+            # il SUO stato e codice; una richiesta scaduta torna con un codice nuovo)
+            vs = DEVICES.via_state(self._dev_id(), self.client_address[0])
+            if vs is not None:
+                return self._send(200, json.dumps({"state": vs[0], "code": vs[1]}), "application/json")
         st, dev = self._auth(q, create=u.path in ("/", "/devstate"))
         if st == "bad":
             if u.path == "/":   # link vecchio o senza cookie: la pagina prova l'ID salvato nel browser (app iOS)
@@ -3894,19 +4070,14 @@ class Handler(BaseHTTPRequestHandler):
                                   "text/html; charset=utf-8", {"Set-Cookie": self._dev_cookie(dev)})
             return self._send(403, json.dumps({st: True}), "application/json")
         if u.path == "/":
-            # cookie: dopo aver tolto il token dall'URL, un ricaricamento della pagina funziona ancora
-            cookies = ["td=%s; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict" % self.server.token]
-            if dev:
-                cookies.append(self._dev_cookie(dev))
-            return self._send(200, render_page(self.server.token, dev or ""), "text/html; charset=utf-8",
-                              {"Set-Cookie": cookies})
+            return self._send_page(dev)
         if u.path == "/ping":
             return self._send(200, "ok")
         if u.path == "/manifest.json":   # "Aggiungi a schermata Home": app a tutto schermo che riparte gia' collegata
             return self._send(200, json.dumps(web_manifest(self.server.token)), "application/manifest+json")
         if u.path.startswith("/appicon/") and u.path.endswith(".png"):
             key = u.path[len("/appicon/"):-len(".png")]
-            data = app_icon(key) if re.match(r"^[0-9a-f]{16}$", key) else None
+            data = app_icon(key) if re.match(r"^[0-9a-f]{16}\Z", key) else None
             if data is None:
                 return self._send(404, "404")
             return self._send(200, data, "image/png", {"Cache-Control": "private, max-age=86400"})
@@ -3950,7 +4121,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"st": DISCORD.state(), "vc": DISCORD.vc_state()}), "application/json")
         if u.path in ("/dcguilds", "/dcch"):
             gid = (q.get("g") or [""])[0]
-            if u.path == "/dcch" and not re.match(r"^\d{5,25}$", gid):
+            if u.path == "/dcch" and not re.match(r"^\d{5,25}\Z", gid):
                 return self._send(400, "server non valido")
             try:
                 data = DISCORD.guilds() if u.path == "/dcguilds" else DISCORD.channels(gid)
@@ -3965,6 +4136,7 @@ class Handler(BaseHTTPRequestHandler):
                 st = {}
             st["hd"] = cd_state()
             st["rev"] = CFG_REV
+            st["pcs"] = pcs_list()     # stesso elenco che la pagina riceve al caricamento: la pagina non si ricarica mai
             if "g" in q:
                 st["dc"] = DISCORD.state()
                 if any("_mon" in ROWS[sid] for sid in ROW_SIDS):
@@ -3985,14 +4157,6 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as e:
                 self.log_message("ERRORE volume: %s", e)
                 return self._send(500, "errore audio")
-        if u.path.startswith("/icon/") and u.path.endswith(".svg"):
-            name = u.path[len("/icon/"):-len(".svg")]
-            path = os.path.join(ICON_DIR, name + ".svg")
-            if ICON_RE.match(name) and os.path.isfile(path):
-                with open(path, "rb") as f:
-                    return self._send(200, f.read(), "image/svg+xml", {
-                        "Cache-Control": "private, max-age=86400",
-                        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'"})
         self._send(404, "404")
 
     def _yt(self, form):
@@ -4040,13 +4204,16 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             return self._send(403, "403 Forbidden")
         u = urlparse(self.path)
-        st, _dev = self._auth(parse_qs(u.query))
+        if u.path == "/hello" or u.path.startswith("/peer/"):
+            return self._peer("POST", u)
+        st, dev = self._auth(parse_qs(u.query))
         if st == "bad":
             return self._send(403, "403 Forbidden")
         if st != "ok":
             return self._send(403, json.dumps({st: True}), "application/json")
         if u.path not in ("/press", "/hd2sync", "/loadout", "/settings", "/volume", "/focus", "/appvol", "/media",
-                          "/mouse", "/type", "/key", "/mic", "/discord", "/winact", "/layout", "/restart", "/update", "/yt"):
+                          "/mouse", "/type", "/key", "/mic", "/discord", "/winact", "/layout", "/restart", "/update", "/yt",
+                          "/switch"):
             return self._send(404, "404")
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -4061,6 +4228,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._input(u.path, form)
         if u.path == "/yt":
             return self._yt(form)
+        if u.path == "/switch":
+            return self._switch(form, dev)
         if u.path == "/hd2sync":
             try:
                 ids, codes = sync_loadout()
@@ -4212,7 +4381,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/discord" and (form.get("a") or [""])[0] in ("join", "leave", "uvol", "umute"):
             act = form["a"][0]
             c, uid, v = (form.get("c") or [""])[0], (form.get("u") or [""])[0], (form.get("v") or [""])[0]
-            idre = re.compile(r"^\d{5,25}$")
+            idre = re.compile(r"^\d{5,25}\Z")
             try:
                 if act == "join":
                     if not idre.match(c):
@@ -4265,7 +4434,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/appvol":
             key = (form.get("k") or [""])[0]
             level, mute = (form.get("vol") or [None])[0], (form.get("mute") or [None])[0]
-            if not (key == "system" or re.match(r"^[0-9a-f]{16}$", key)) or mute not in (None, "0", "1"):
+            if not (key == "system" or re.match(r"^[0-9a-f]{16}\Z", key)) or mute not in (None, "0", "1"):
                 return self._send(400, "richiesta non valida")
             try:
                 level = None if level is None else max(0, min(100, int(level)))
@@ -4355,12 +4524,132 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(500, "errore input")
         return self._send(200, "ok")
 
+    # --- rotte tra PC (niente token: rete dell'hotspot + firma) ---
+    def _peer_json(self, code, obj, key=None, caller=None):
+        """Risposta JSON; dopo l'abbinamento (key) firmata con "RESP", mittente = noi, destinatario = chi chiama."""
+        data = json.dumps(obj).encode("utf-8")
+        hdrs = None
+        if key is not None:
+            ts = int(time.time())
+            hdrs = {"X-Peer": ME["id"], "X-Ts": str(ts),
+                    "X-Sig": peers.sign(key, "RESP", self.path, ts, data, ME["id"], caller)}
+        return self._send(code, data, "application/json", hdrs)
+
+    def _peer(self, method, u):
+        if ME is None or PEERS is None or PAIR is None or (method, u.path) not in PEER_ROUTES:
+            return self._send(404, "404")
+        ip = self.client_address[0]
+        if not peer_ip_ok(ip):
+            return self._send(403, "403 Forbidden")
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._send(400, "400")
+        if n < 0:
+            return self._send(400, "400")
+        if n > PEER_BODY_MAX:
+            return self._send(413, "413")
+        raw = self.rfile.read(n) if n else b""
+        if u.path == "/hello":         # ricerca in rete: pubblica, solo chi siamo
+            return self._peer_json(200, {"app": "TabDeck", "id": ME["id"], "name": ME["name"], "ver": VERSION,
+                                         "proto": peers.PROTO})
+        if u.path == "/peer/hello":    # abbinamento: risponde solo con Collega aperto verso quel PC
+            reply = PAIR.on_hello(_json_dict(raw), ip)
+            return self._peer_json(200, reply) if reply is not None else self._send(403, "403 Forbidden")
+        if u.path == "/peer/reveal":   # abbinamento, passo 3: B rivela i valori del suo impegno
+            reply = PAIR.on_reveal(_json_dict(raw), ip)
+            return self._peer_json(200, reply) if reply is not None else self._send(403, "403 Forbidden")
+        # da qui tutto firmato: X-Peer (mittente), X-Ts, X-Sig
+        sender, ts, sig = self.headers.get("X-Peer"), self.headers.get("X-Ts") or "", self.headers.get("X-Sig") or ""
+        if not peers.valid_id(sender) or sender == ME["id"] or not _TS_RE.match(ts) or not _SIG_RE.match(sig):
+            return self._send(403, "403 Forbidden")
+        linked = PEERS.get(sender)
+        keys = []
+        if u.path in PEER_PENDING_ROUTES:
+            pk = PAIR.pending_key(sender)
+            if pk is not None:
+                keys.append(("pending", pk))
+        if linked is not None:
+            keys.append(("linked", linked["key"]))
+        if not keys:
+            if u.path in PEER_PENDING_ROUTES:
+                return self._send(403, "403 Forbidden")
+            return self._send(403, json.dumps({"unlinked": True}), "application/json")
+        kind = key = None
+        for k_kind, k in keys:
+            if SIGCHECK.ok(k, method, self.path, int(ts), raw, sig, sender, ME["id"]):
+                kind, key = k_kind, k
+                break
+        if key is None:
+            return self._send(403, "403 Forbidden")
+        obj = _json_dict(raw) if raw else {}
+        if obj is None:
+            return self._peer_json(400, {"ok": False}, key, sender)
+        if u.path in PEER_PENDING_ROUTES:
+            if obj.get("id") != sender:
+                return self._peer_json(400, {"ok": False}, key, sender)
+            if kind == "linked":       # conferma ripetuta a collegamento gia' salvato, o annullo tardivo
+                return self._peer_json(200, {"ok": True}, key, sender)
+            if u.path == "/peer/confirm":
+                ok = PAIR.on_confirm(sender, obj.get("mac"))
+            else:
+                ok = PAIR.on_cancel(sender)
+            return self._peer_json(200 if ok else 403, {"ok": bool(ok)}, key, sender)
+        if kind != "linked":
+            return self._send(403, "403 Forbidden")
+        if u.path == "/peer/status":
+            return self._peer_json(200, {"name": ME["name"], "devices": self._peer_devices(key, sender)}, key, sender)
+        if u.path == "/peer/unlink":
+            PEERS.remove(sender)
+            return self._peer_json(200, {"ok": True}, key, sender)
+        return self._peer_ticket(obj, key, sender, linked)
+
+    @staticmethod
+    def _peer_devices(key, caller):
+        """Dispositivi di questo PC per l'altro: mai l'ID, solo ref (quello dell'altro se arrivato da li')."""
+        store = DEVICES
+        if store is None:
+            return []
+        now, out = time.time(), []
+        rows = [(d, False) for d in store.approved()] + [(p, True) for p in store.pending()]
+        for d, pend in rows:
+            ref = d["ref"] if d.get("via") == caller and peers.valid_id(d.get("ref")) else \
+                (d.get("aliases") or {}).get(caller) or peers.dev_tag(key, d["id"])
+            last = (d.get("t") if pend else d.get("last")) or 0
+            out.append({"ref": ref, "name": peers.safe_name(d.get("name")) or "Dispositivo",
+                        "active": (not pend) and now - last < PEER_ACTIVE_S, "last": last, "pending": pend})
+        return out
+
+    def _peer_ticket(self, obj, key, caller, linked):
+        """Biglietto per un dispositivo che arriva dall'altro PC: con fiducia accesa (o gia' approvato una volta)
+        entra subito, altrimenti resta in attesa con il codice come un dispositivo nuovo."""
+        store, tickets = DEVICES, TICKETS
+        if store is None or tickets is None:
+            return self._peer_json(503, {"ok": False}, key, caller)
+        ref, ip, ua = obj.get("ref"), obj.get("ip"), obj.get("ua")
+        bound = self.server.server_address[0]
+        if not peers.valid_id(ref) or not isinstance(ua, str) or not peer_net_ok(ip, bound):
+            return self._peer_json(400, {"ok": False}, key, caller)
+        ua = "".join(c for c in ua if c.isprintable())[:200]
+        name = peers.safe_name(obj.get("name")) or devices.ua_name(ua)
+        tab = obj.get("tab") if obj.get("tab") in [t for t, _n, _d, _i in NAV] else None
+        local = clean_local(obj.get("local"))
+        known = store.find_via(caller, ref)
+        if known is not None or linked["trust"]:
+            dev = store.admit_via(ip, ua, name, caller, ref)
+        else:
+            dev = store.pend_via(ip, ua, name, caller, ref)
+        if known is None:
+            _mark_fresh(dev)
+        tk = tickets.issue(dev, ip, devices.ua_name(ua), tab, local, peer=caller)
+        return self._peer_json(200, {"url": "http://%s:%d/?tk=%s" % (bound, PORT, tk)}, key, caller)
+
     def do_PUT(self):
         self._send(405, "405")
     do_DELETE = do_PATCH = do_PUT
 
     def log_message(self, fmt, *args):
-        if getattr(self, "path", "").startswith(("/ping", "/icon/", "/appicon/", "/volume", "/windows", "/state", "/audio", "/cover/", "/appvol", "/mouse", "/type", "/stats", "/dc", "/discord", "/yt")) and len(args) > 1 and str(args[1]) == "200":
+        if getattr(self, "path", "").startswith(("/ping", "/icon/", "/appicon/", "/volume", "/windows", "/state", "/audio", "/cover/", "/appvol", "/mouse", "/type", "/stats", "/dc", "/discord", "/yt", "/hello", "/peer/status")) and len(args) > 1 and str(args[1]) == "200":
             return  # ping e icone riusciti non intasano il log
         msg = (fmt % args).replace(self.server.token, "***")  # mai il token nei log
         msg = _LOG_TOKEN_RE.sub(r"\1***", msg)               # nemmeno quelli vecchi o sbagliati
@@ -4368,7 +4657,7 @@ class Handler(BaseHTTPRequestHandler):
                                             self.client_address[0], msg))
 
 
-_LOG_TOKEN_RE = re.compile(r"([?&]t=)[^&\s]+")
+_LOG_TOKEN_RE = re.compile(r"([?&](?:t|tk|d)=)[^&\s]+")   # token, biglietti di passaggio, ID dispositivo
 
 
 def find_adb():
@@ -4407,6 +4696,533 @@ def open_on_tablet(adb, url, serial):
               "-e", "com.android.browser.application_id", "tabdeck") is not None
     print("[%s] %s" % (time.strftime("%H:%M:%S"), "pagina aperta sul tablet" if ok else "apertura sul tablet NON riuscita"))
     return ok
+
+
+# ---------------------------------------------------------------------------
+# ALTRI PC COLLEGATI: ricerca in rete (/hello), abbinamento (/peer/hello, /peer/reveal, /peer/confirm, /peer/cancel) e
+# richieste firmate tra PC (/peer/status, /peer/ticket, /peer/unlink). Le rotte /peer/* non usano il token:
+# valgono solo dalla rete dell'hotspot e (dopo l'abbinamento) solo con una firma valida; anche le risposte sono
+# firmate e chi chiama scarta quelle senza firma giusta come se l'altro PC fosse spento. Gli ID dei dispositivi
+# non passano mai tra i PC (si manda solo ref = peers.dev_tag). Mai chiavi, firme o biglietti nei log.
+# ---------------------------------------------------------------------------
+PEER_BODY_MAX = 4096       # corpo massimo di una richiesta /peer/*
+PEER_RESP_MAX = 65536      # risposta massima letta dall'altro PC
+PEER_ACTIVE_S = 10         # un dispositivo e' "attivo" se visto negli ultimi 10 s (come nella finestra)
+PEER_ROUTES = {("GET", "/hello"), ("POST", "/peer/hello"), ("POST", "/peer/reveal"), ("POST", "/peer/confirm"),
+               ("POST", "/peer/cancel"), ("POST", "/peer/ticket"), ("GET", "/peer/status"), ("POST", "/peer/unlink")}
+PEER_PENDING_ROUTES = ("/peer/confirm", "/peer/cancel")       # firmate con la chiave del tentativo in corso
+SIGCHECK = peers.SigCheck(time.time)      # firme delle richieste in arrivo
+RESP_CHECK = peers.SigCheck(time.time)    # firme delle risposte dell'altro PC
+PEER_UNLINKED = set()      # PC che dicono di non conoscerci (403 non firmato): solo un segno, mai si cancella la chiave
+LOCAL_OK = {"fs": ("on", "off"), "kbpos": ("left", "right", "top", "bottom"), "kbtype": ("full", "std", "ess"),
+            "kb": ("on", "off"), "mb": ("right", "left", "top", "bottom"), "fling": ("on", "off")}
+_TS_RE = re.compile(r"^[0-9]{1,12}\Z")     # \Z (non $): niente "\n" finale
+_SIG_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_TK_RE = re.compile(r"^[0-9a-f]{32}\Z")     # biglietto di passaggio (peers.Tickets)
+# rimbalzo di /?tk= (il biglietto, gia' controllato: 32 esadecimali, va nello script cosi' com'e')
+BOUNCE_HTML = ('<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+               '<title>TabDeck</title></head><body style="background:#0a0b08"><script>(function () {'
+               ' var id = ""; try { id = localStorage.getItem("tdd") || ""; } catch (e) {}'
+               ' if (!/^[0-9a-f]{32}$/.test(id)) { id = ""; }'
+               ' location.replace("/?tk=%s&h=1" + (id ? "&d=" + id : ""));'
+               ' })();</script></body></html>')
+_FRESH = {}                # ID creati da un biglietto (/peer/ticket) -> quando: si possono togliere al ritorno a casa
+_FRESH_LOCK = threading.Lock()
+
+
+def _mark_fresh(dev):
+    t = time.monotonic()
+    with _FRESH_LOCK:
+        for k in [k for k, v in _FRESH.items() if t - v > 2 * peers.TICKET_TTL]:
+            del _FRESH[k]
+        _FRESH[dev] = t
+
+
+def _take_fresh(dev):
+    with _FRESH_LOCK:
+        v = _FRESH.pop(dev, None)
+    return v is not None and time.monotonic() - v <= 2 * peers.TICKET_TTL
+
+
+def _merge_home(store, home, dev):
+    """Ritorno a casa (home = ID approvato su questo PC, dev = ID del biglietto): la voce del biglietto se ne va se
+    e' in attesa o appena creata per questo passaggio, e (via, ref) diventa un alias di home."""
+    fresh = _take_fresh(dev)
+    row = next((d for d in store.approved() + store.pending() if d["id"] == dev), None)
+    if row is None or not (peers.valid_id(row.get("via")) and peers.valid_id(row.get("ref"))):
+        return
+    if store.is_approved(dev):
+        if fresh:
+            store.remove(dev)
+    else:
+        store.drop_pending(dev)
+    store.add_alias(home, row["via"], row["ref"])
+
+
+def peer_ip_ok(ip):
+    """Le rotte /peer/* rispondono solo dalla rete dell'hotspot (e da 127.0.0.1, per i test)."""
+    return isinstance(ip, str) and (ip == "127.0.0.1" or ip.startswith(ALLOWED_NETS))
+
+
+def _my_ip():
+    srv = SERVER
+    return srv.server_address[0] if srv is not None else None
+
+
+def peer_network(my_ip):
+    """Rete in cui si cercano e si accettano gli altri PC: quella del controllo del firewall (firewall.subnet_for:
+    /28 sull'hotspot 172.20.10.x, /24 altrove). None se l'indirizzo di questo PC non e' valido."""
+    sub = firewall.subnet_for(my_ip) if isinstance(my_ip, str) else None
+    try:
+        return ipaddress.IPv4Network(sub) if sub else None
+    except ValueError:
+        return None
+
+
+def peer_net_ok(ip, my_ip=None):
+    """Indirizzo arrivato da fuori: IPv4 scritto in forma normale, dentro la rete di questo PC (peer_network; escluse
+    rete e broadcast). Si chiama solo chi passa questo controllo."""
+    my_ip = my_ip or _my_ip()
+    net = peer_network(my_ip)
+    if not isinstance(ip, str) or net is None:
+        return False
+    try:
+        a = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    return str(a) == ip and a in net and a not in (net.network_address, net.broadcast_address)
+
+
+def peer_origin(store, peer_id):
+    """Origine "http://ip:porta" di un PC collegato, presa SOLO dalla voce salvata in PEERS (per l'iframe di ?e=1).
+    None se il PC non e' collegato o la voce non e' un indirizzo IP + porta validi."""
+    p = store.get(peer_id) if store is not None and peers.valid_id(peer_id) else None
+    if p is None:
+        return None
+    ip, port = p.get("ip"), p.get("port")
+    try:
+        ok = isinstance(ip, str) and ipaddress.ip_address(ip).version == 4
+    except ValueError:
+        ok = False
+    if not ok or isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        return None
+    return "http://%s:%d" % (ip, port)
+
+
+def clean_local(d):
+    """Opzioni del dispositivo arrivate dall'altro PC: solo le chiavi LOCAL note con un valore ammesso."""
+    if not isinstance(d, dict):
+        return {}
+    return {k: v for k, v in d.items() if k in LOCAL_OK and isinstance(v, str) and v in LOCAL_OK[k]}
+
+
+def _json_dict(raw):
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def peer_http(ip, port, method, path, body=None, key=None, peer_id=None, timeout=peers.PEER_TIMEOUT, me_id=None):
+    """Richiesta all'altro PC -> dict, o None (errore, attesa scaduta, non 200, JSON non valido, firma della
+    risposta assente o sbagliata). Con key la richiesta e' firmata e la risposta deve esserlo da peer_id.
+    Con key al percorso si aggiunge n=<nonce> (anche nella firma).
+    Un 403 {"unlinked": true} (l'altro non ci conosce piu') torna {"unlinked": True}: non puo' essere firmato,
+    quindi serve solo a segnarlo in memoria (PEER_UNLINKED), mai a cancellare il collegamento."""
+    if not peer_net_ok(ip) or isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        return None
+    if key is not None:
+        me_id = me_id or (ME["id"] if ME else None)
+        if not (peers.valid_id(me_id) and peers.valid_id(peer_id)):
+            return None
+    data = b"" if body is None else json.dumps(body).encode("utf-8")
+    h = {"Host": "%s:%d" % (ip, port), "Connection": "close"}
+    if body is not None:
+        h["Content-Type"] = "application/json"
+    if key is not None:
+        # nonce nel percorso firmato: due richieste uguali nello stesso secondo non sembrano una ripetizione, e la
+        # risposta (firmata sullo stesso percorso) vale solo per questa richiesta
+        path += ("&" if "?" in path else "?") + "n=" + secrets.token_hex(8)
+        ts = int(time.time())
+        h.update({"X-Peer": me_id, "X-Ts": str(ts), "X-Sig": peers.sign(key, method, path, ts, data, me_id, peer_id)})
+    # timeout = tempo TOTALE: un PC che manda un byte alla volta non tiene fermo chi chiama (es. /switch)
+    deadline = time.monotonic() + timeout
+    c = http.client.HTTPConnection(ip, port, timeout=timeout)
+    sock = timer = None
+
+    def cut():                 # allo scadere chiude la connessione anche a meta' delle intestazioni
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except (OSError, AttributeError):
+            pass
+    try:
+        c.request(method, path, body=data or None, headers=h)
+        sock = c.sock
+        left = deadline - time.monotonic()
+        if sock is None or left <= 0:
+            return None
+        sock.settimeout(left)
+        timer = threading.Timer(left, cut)
+        timer.daemon = True
+        timer.start()
+        r = c.getresponse()
+        status, rh = r.status, r.msg
+        parts, size = [], 0
+        while size <= PEER_RESP_MAX and not r.isclosed():   # finita la risposta, il socket e' gia' chiuso
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            sock.settimeout(left)
+            chunk = r.read1(PEER_RESP_MAX + 1 - size)
+            if not chunk:
+                break
+            parts.append(chunk)
+            size += len(chunk)
+        if time.monotonic() >= deadline:
+            return None
+        raw = b"".join(parts)
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        if timer is not None:
+            timer.cancel()
+        c.close()
+    obj = _json_dict(raw) if len(raw) <= PEER_RESP_MAX else None
+    if obj is None:
+        return None
+    if status == 403 and key is not None and obj.get("unlinked") is True:
+        PEER_UNLINKED.add(peer_id)
+        return {"unlinked": True}
+    if status != 200:
+        return None
+    if key is not None:
+        ts, sig = rh.get("X-Ts") or "", rh.get("X-Sig") or ""
+        if rh.get("X-Peer") != peer_id or not _TS_RE.match(ts) or not _SIG_RE.match(sig) \
+                or not RESP_CHECK.ok(key, "RESP", path, int(ts), raw, sig, peer_id, me_id):
+            return None
+        PEER_UNLINKED.discard(peer_id)
+    return obj
+
+
+PEER_HTTP = peer_http      # i test la sostituiscono
+
+
+PROBE_WORKERS = 32     # richieste /hello in parallelo (una /24 ha 253 indirizzi: non 253 thread insieme)
+
+
+def probe_subnet(my_ip):
+    """Ricerca dei PC TabDeck: GET /hello sugli altri indirizzi della rete di questo PC (peer_network: 13 sulla /28
+    dell'hotspot, 253 su una /24), in parallelo con al massimo PROBE_WORKERS richieste insieme.
+    Ogni risposta valida va in PEERS.seen (un PC collegato con un IP nuovo diventa solo candidato)."""
+    net = peer_network(my_ip)
+    if net is None:
+        return []
+    hosts = [str(h) for h in net.hosts() if str(h) != my_ip]
+    port, me = PORT, ME
+
+    def one(ip):
+        r = PEER_HTTP(ip, port, "GET", "/hello", timeout=peers.PROBE_TIMEOUT)
+        if not isinstance(r, dict) or r.get("app") != "TabDeck" or r.get("proto") != peers.PROTO \
+                or not peers.valid_id(r.get("id")) or (me and r["id"] == me["id"]):
+            return None
+        name = peers.safe_name(r.get("name")) or "PC"
+        ver = r.get("ver") if isinstance(r.get("ver"), str) else None
+        if PEERS is not None:
+            PEERS.seen(r["id"], name, ip, port, ver)
+        return {"id": r["id"], "name": name, "ip": ip, "port": port, "ver": ver}
+    if not hosts:
+        return []
+    with ThreadPoolExecutor(max_workers=min(len(hosts), PROBE_WORKERS)) as ex:
+        return [x for x in ex.map(one, hosts) if x]
+
+
+def verify_candidate(peer_id):
+    """Un PC collegato visto a un indirizzo nuovo: lo si sposta li' solo se /peer/status da quell'indirizzo
+    risponde con la firma giusta (un impostore che risponde a /hello con l'ID di un PC collegato non basta)."""
+    p = PEERS.get(peer_id) if PEERS is not None else None
+    if not p or not p["candidate_ip"]:
+        return False
+    r = PEER_HTTP(p["candidate_ip"], p["candidate_port"], "GET", "/peer/status", None, p["key"], peer_id)
+    if r is None or r.get("unlinked"):
+        return False
+    return PEERS.confirm_ip(peer_id, p["candidate_ip"], p["candidate_port"])
+
+
+def peer_ref(key, peer_id, dev_id):
+    """Etichetta di un nostro dispositivo per peer_id: quella che ci aveva dato lui se il dispositivo era arrivato
+    da li', altrimenti dev_tag(chiave, nostro ID). L'ID non esce mai."""
+    if DEVICES is not None:
+        for d in DEVICES.approved() + DEVICES.pending():
+            if d["id"] == dev_id:
+                if d.get("via") == peer_id and d.get("ref"):
+                    return d["ref"]
+                if (d.get("aliases") or {}).get(peer_id):     # tornato a casa da li': l'etichetta che conosce lui
+                    return d["aliases"][peer_id]
+                break
+    return peers.dev_tag(key, dev_id)
+
+
+# --- Schema dei collegamenti (finestra sul PC): stato dei dispositivi degli altri PC ---
+SCHEMA_POLL_S = 5          # con la finestra aperta su Schema si chiede /peer/status ogni 5 s
+SCHEMA_STALE_S = 15        # risposta piu' vecchia di 15 s (o ultimo giro fallito): PC non raggiungibile
+SCHEMA_WANT_S = 10         # Schema guardato negli ultimi 10 s (schema_data chiamata dalla finestra)
+SCHEMA_DEV_MAX = 100       # dispositivi di un altro PC presi in considerazione al massimo
+SCHEMA_CACHE = {}          # id del PC -> (istante, stato pulito | None)
+SCHEMA_LAST = {}           # id del PC -> ultimo stato buono (i suoi dispositivi restano visibili se non risponde)
+# want: ultima volta che la finestra ha chiesto lo Schema; since: inizio di questa "visione" (lo Schema torna
+# guardato dopo una pausa): le risposte piu' vecchie non dicono niente, finche' non arriva un giro nuovo il PC
+# e' "in verifica" (non rosso)
+_SCHEMA = {"want": 0.0, "since": 0.0, "started": False}
+_SCHEMA_LOCK = threading.Lock()
+_SCHEMA_WAKE = threading.Event()     # lo Schema torna guardato: il thread chiede subito, senza aspettare 5 s
+
+
+def match_devices(mine, theirs, key, peer_id):
+    """Stesso dispositivo qui e su peer_id -> {nostro ID: ref di li'}. theirs: righe di /peer/status di peer_id.
+    E' lui se il ref di li' e' dev_tag(chiave, nostro ID) (arrivato da qui), o il ref che abbiamo salvato
+    arrivando da li' (via = peer_id), o il suo alias per peer_id (tornato a casa da li')."""
+    refs = {x.get("ref") for x in theirs if isinstance(x, dict) and peers.valid_id(x.get("ref"))}
+    out, used = {}, set()
+    for d in mine:
+        cands = [peers.dev_tag(key, d["id"])]
+        if d.get("via") == peer_id and peers.valid_id(d.get("ref")):
+            cands.append(d["ref"])
+        a = (d.get("aliases") or {}).get(peer_id)
+        if peers.valid_id(a):
+            cands.append(a)
+        for c in cands:
+            if c in refs and c not in used:
+                out[d["id"]] = c
+                used.add(c)
+                break
+    return out
+
+
+def _schema_status(r):
+    """Risposta di /peer/status -> {"name", "devices": [{"ref","name","active","last","pending"}]} pulita, o None."""
+    if not isinstance(r, dict) or r.get("unlinked") or not isinstance(r.get("devices"), list):
+        return None
+    out = []
+    for x in r["devices"][:SCHEMA_DEV_MAX]:
+        if not isinstance(x, dict) or not peers.valid_id(x.get("ref")):
+            continue
+        last = x.get("last")
+        ok = isinstance(last, (int, float)) and not isinstance(last, bool) and 0 <= last < 1e11
+        out.append({"ref": x["ref"], "name": peers.safe_name(x.get("name")) or "Dispositivo",
+                    "active": x.get("active") is True, "last": float(last) if ok else 0.0,
+                    "pending": x.get("pending") is True})
+    return {"name": peers.safe_name(r.get("name")), "devices": out}
+
+
+def schema_poll():
+    """Un giro: /peer/status firmato a ogni PC collegato, in parallelo (thread dello Schema, mai quello di Tk)."""
+    store = PEERS
+    if store is None:
+        return
+    linked = [p for p in (store.get(x["id"]) for x in store.peers()) if p]
+
+    def one(p):
+        st = _schema_status(PEER_HTTP(p["ip"], p["port"], "GET", "/peer/status", None, p["key"], p["id"]))
+        with _SCHEMA_LOCK:
+            SCHEMA_CACHE[p["id"]] = (time.time(), st)
+            if st is not None:
+                SCHEMA_LAST[p["id"]] = st
+    if linked:
+        with ThreadPoolExecutor(max_workers=len(linked)) as ex:
+            list(ex.map(one, linked))
+    ids = {p["id"] for p in linked}
+    with _SCHEMA_LOCK:                 # PC scollegati: via dalla cache
+        for d in (SCHEMA_CACHE, SCHEMA_LAST):
+            for i in [i for i in d if i not in ids]:
+                d.pop(i, None)
+
+
+def _schema_step():
+    """Chiede lo stato agli altri PC solo con la finestra visibile e lo Schema guardato di recente."""
+    if not _WINDOW_HIDDEN() and time.time() - _SCHEMA["want"] <= SCHEMA_WANT_S:
+        schema_poll()
+
+
+def _schema_loop():
+    while not _STOP.is_set():
+        t = time.monotonic()
+        try:
+            _schema_step()
+        except Exception as e:
+            print("[%s] schema: %s" % (time.strftime("%H:%M:%S"), type(e).__name__))
+        if _STOP.is_set():
+            break
+        _SCHEMA_WAKE.wait(max(0.5, SCHEMA_POLL_S - (time.monotonic() - t)))
+        _SCHEMA_WAKE.clear()
+
+
+def _schema_start():
+    """Il thread dello Schema parte la prima volta che la finestra lo chiede."""
+    with _SCHEMA_LOCK:
+        if _SCHEMA["started"]:
+            return
+        _SCHEMA["started"] = True
+    threading.Thread(target=_schema_loop, name="schema", daemon=True).start()
+
+
+def peer_ticket(peer_id, dev_id, ip, ua, tab, local):
+    """Chiede a peer_id un biglietto di passaggio per un nostro dispositivo approvato. -> {"url"}, {"unlinked"},
+    o None (PC non collegato o non raggiungibile). Il corpo ha solo ref, name, ua, ip, tab, local."""
+    p = PEERS.get(peer_id) if PEERS is not None else None
+    if p is None or DEVICES is None:
+        return None
+    name = next((d["name"] for d in DEVICES.approved() if d["id"] == dev_id), None)
+    if name is None:
+        return None
+    body = {"ref": peer_ref(p["key"], peer_id, dev_id), "name": peers.safe_name(name), "ua": (ua or "")[:200],
+            "ip": ip, "tab": tab, "local": clean_local(local)}
+    return PEER_HTTP(p["ip"], p["port"], "POST", "/peer/ticket", body, p["key"], peer_id)
+
+
+# --- abbinamento: azioni chiamate dalla finestra (Collega / Approva / Rifiuta / Scollega) ---
+_PAIR_THREADS = set()      # thread di invio in corso, per (azione, PC): mai due uguali
+_PAIR_THREADS_LOCK = threading.Lock()
+
+
+def _pair_thread(name, target, fn, *args):
+    tag = (name, target)
+    with _PAIR_THREADS_LOCK:
+        if tag in _PAIR_THREADS:
+            return None
+        _PAIR_THREADS.add(tag)
+
+    def run():
+        try:
+            fn(*args)
+        except Exception as e:
+            print("[%s] abbinamento: %s" % (time.strftime("%H:%M:%S"), type(e).__name__))
+        finally:
+            with _PAIR_THREADS_LOCK:
+                _PAIR_THREADS.discard(tag)
+    th = threading.Thread(target=run, name="pair-" + name, daemon=True)
+    th.start()
+    return th
+
+
+def _hello_loop(target):
+    """Lato B: manda /peer/hello (l'impegno) ogni secondo finche' A risponde, poi /peer/reveal ogni secondo
+    finche' A lo accetta (codice pronto su entrambi), o finche' il tentativo finisce."""
+    while not _STOP.is_set():
+        st = PAIR.state()
+        if st is None or st["target"] != target or st["role"] != "send" or st["sas"]:
+            return
+        if st["ip"]:
+            rev = PAIR.make_reveal()
+            if rev is None:
+                hello = PAIR.make_hello()
+                r = PEER_HTTP(st["ip"], st["port"], "POST", "/peer/hello", hello) if hello is not None else None
+                rev = PAIR.on_hello_reply(r) if r is not None else None
+            if rev is not None:
+                r = PEER_HTTP(st["ip"], st["port"], "POST", "/peer/reveal", rev)
+                if r is not None and PAIR.on_reveal_reply(r):
+                    return
+        _STOP.wait(1)
+
+
+def pair_start(peer_id, ip=None, port=None):
+    """Clic su Collega: apre il tentativo; il lato "send" manda hello finche' l'altro risponde. -> ruolo o None."""
+    if PAIR is None:
+        return None
+    role = PAIR.open(peer_id, ip, port)
+    if role == "send":
+        _pair_thread("hello", peer_id, _hello_loop, peer_id)
+    return role
+
+
+def _confirm_loop(target, ip, port, key, mac, until):
+    """Manda la nostra conferma ogni secondo finche' l'altro la accetta o la finestra di abbinamento finisce."""
+    while not _STOP.is_set() and time.time() < until:
+        r = PEER_HTTP(ip, port, "POST", "/peer/confirm", {"id": ME["id"], "mac": mac}, key, target)
+        if r is not None and r.get("ok") is True:
+            return True
+        _STOP.wait(1)
+    return False
+
+
+def pair_approve():
+    """Approva (il codice coincide): approvazione locale e invio della conferma all'altro PC. -> True se partita."""
+    if PAIR is None:
+        return False
+    st = PAIR.state()
+    if st is None:
+        return False
+    key = PAIR.pending_key(st["target"])
+    mac = PAIR.approve()
+    if key is None or mac is None or not st["ip"]:
+        return False
+    _pair_thread("confirm", st["target"], _confirm_loop, st["target"], st["ip"], st["port"], key, mac, st["until"])
+    return True
+
+
+def pair_refuse():
+    """Rifiuta / annulla: chiude il tentativo e lo dice all'altro PC (una volta, se c'era gia' una chiave)."""
+    if PAIR is None:
+        return False
+    st = PAIR.state()
+    key = PAIR.pending_key(st["target"]) if st else None
+    if not PAIR.refuse():
+        return False
+    if key is not None and st["ip"]:
+        _pair_thread("cancel", st["target"], PEER_HTTP, st["ip"], st["port"], "POST", "/peer/cancel",
+                     {"id": ME["id"]}, key, st["target"])
+    return True
+
+
+def peer_unlink(peer_id):
+    """Scollega: cancella il collegamento qui e lo dice all'altro PC (firmato, una volta; se e' spento lo scoprira'
+    alla sua prossima richiesta)."""
+    p = PEERS.get(peer_id) if PEERS is not None else None
+    if p is None:
+        return False
+    PEERS.remove(peer_id)
+    PEER_UNLINKED.discard(peer_id)
+    _pair_thread("unlink", peer_id, PEER_HTTP, p["ip"], p["port"], "POST", "/peer/unlink", {}, p["key"], peer_id)
+    return True
+
+
+# --- ricerca periodica, dal ciclo di serve_loop ---
+_DISC = {"t": 0.0, "busy": False}
+_DISC_LOCK = threading.Lock()
+
+
+def _discover(my_ip):
+    try:
+        probe_subnet(my_ip)
+        for p in PEERS.peers():
+            verify_candidate(p["id"])
+    except Exception as e:
+        print("[%s] ricerca PC: %s" % (time.strftime("%H:%M:%S"), type(e).__name__))
+    finally:
+        with _DISC_LOCK:
+            _DISC["busy"] = False
+
+
+def peer_tick(my_ip):
+    """Ogni giro di serve_loop (3 s): scadenza dell'abbinamento; ricerca dei PC ogni 10 s con la finestra
+    visibile, ogni 60 s altrimenti, in un thread a parte (il ciclo non si blocca mai)."""
+    if PAIR is None or PEERS is None:
+        return
+    PAIR.expire()
+    if not my_ip:
+        return
+    every = 60 if _WINDOW_HIDDEN() else 10
+    t = time.time()
+    with _DISC_LOCK:
+        if _DISC["busy"] or t - _DISC["t"] < every:
+            return
+        _DISC.update(busy=True, t=t)
+    try:
+        threading.Thread(target=_discover, args=(my_ip,), name="peer-discovery", daemon=True).start()
+    except Exception:
+        with _DISC_LOCK:
+            _DISC["busy"] = False      # thread non partito: il giro dopo riprova
+        raise
 
 
 # Il server ascolta su UN indirizzo (quello del PC sull'hotspot), non su 0.0.0.0: le altre schede di rete
@@ -4461,6 +5277,37 @@ def yt_open(front):
 
 
 STATUS = {"state": None, "ip": None, "port": None, "adb": []}   # letto dalla finestra sul PC
+FIREWALL = {"result": None, "started": False, "busy": False}    # controllo del firewall (sola lettura), letto dalla finestra
+
+
+def firewall_check():
+    """Legge le regole 'TabDeck*' (PowerShell, solo Get-*) e le confronta con la rete e il Python di questo PC.
+    Se non riesce a leggere, non dice nulla (nessun falso allarme). Non cambia mai il firewall."""
+    try:
+        subnet = firewall.subnet_for(STATUS.get("ip"))
+        rules = firewall.read_rules() if subnet else None
+        if rules is None:
+            FIREWALL["result"] = None
+            return
+        progs = firewall.python_programs(DATA_DIR, sys.executable)     # pythonw.exe e python.exe (tabdeck.bat)
+        category = firewall.read_category(STATUS.get("ip"))            # Public/Private/Domain, None se non la legge
+        issues = firewall.check(rules, PORT, progs, subnet, sys.executable, category)
+        fix = firewall.fix_command(PORT, progs, firewall.pick_profile(rules, PORT, subnet, category), subnet)
+        FIREWALL["result"] = {"issues": issues, "fix": fix}
+    except Exception as e:
+        print("firewall: %s" % type(e).__name__)
+        FIREWALL["result"] = None
+    finally:
+        FIREWALL["busy"] = False
+
+
+def firewall_recheck():
+    """Controlla in un thread (PowerShell e' lento); una richiesta alla volta."""
+    if FIREWALL["busy"]:
+        return False
+    FIREWALL["busy"] = True
+    threading.Thread(target=firewall_check, name="firewall", daemon=True).start()
+    return True
 _STOP = threading.Event()
 _TRAY = None
 _WINDOW_HIDDEN = lambda: True   # sostituita dalla finestra: serve al riavvio per ripartire uguale
@@ -4675,9 +5522,13 @@ def main():
         print("TabDeck e' gia' in esecuzione (porta %d): mostro la sua finestra." % PORT)
         sys.exit(3)
     setup_log()
-    global DEVICES
+    global DEVICES, ME, PEERS, PAIR, TICKETS
     DEVICES = devices.DeviceStore(os.path.join(DATA_DIR, "devices.json"),
                                   fresh_install=not os.path.exists(TOKEN_FILE))   # prima installazione: approvazione attiva
+    ME = peers.load_identity(os.path.join(DATA_DIR, "pc.json"), socket.gethostname())
+    PEERS = peers.PeerStore(os.path.join(DATA_DIR, "peers.json"))
+    PAIR = peers.Pairing(PEERS, ME["id"], ME["name"], port=PORT)
+    TICKETS = peers.Tickets()
     token = load_token()
 
     def warm_icons():  # prepara in cache le icone di browser e launcher
@@ -4730,6 +5581,13 @@ class _App:
         st["update"] = UPD["latest"] if UPD["latest"] and parse_version(UPD["latest"]) > parse_version(VERSION) else None
         return st
 
+    def firewall(self):
+        """{"issues": [...], "fix": comando} dell'ultimo controllo, o None se non letto. Non cambia nulla."""
+        r = FIREWALL["result"]
+        return {"issues": list(r["issues"]), "fix": r["fix"]} if r else None
+
+    firewall_recheck = staticmethod(firewall_recheck)
+
     def pair_url(self):
         ip = STATUS.get("ip") if STATUS.get("state") == "listening" else None
         return "http://%s:%d/?t=%s" % (ip, PORT, SERVER.token) if ip and SERVER is not None else None
@@ -4754,6 +5612,118 @@ class _App:
         if not adb or not devs:
             return "nousb"
         return "ok" if all([open_on_tablet(adb, url, d) for d in devs]) else "fail"
+
+    # --- altri PC (finestra: sezione "Altri PC"); tutti veloci, la rete la fanno i thread di pair_*/peer_unlink ---
+    def me(self):
+        return {"id": ME["id"], "name": ME["name"]}
+
+    def rename_me(self, name):
+        n = peers.safe_name(name)
+        if not n:
+            return False
+        ME["name"] = n
+        if PAIR is not None:
+            PAIR.me_name = n
+        peers.save_identity(os.path.join(DATA_DIR, "pc.json"), ME)
+        return True
+
+    def peer_rows(self):
+        """Collegati + visti in rete non collegati. Il nome di un collegato e' sempre quello salvato: quello
+        scoperto in rete non e' autenticato."""
+        on = peers_online(PEERS)
+        rows = [{"id": p["id"], "name": peers.safe_name(p["name"]) or "PC", "ip": p["ip"], "linked": True,
+                 "online": p["id"] in on, "trust": p["trust"], "maybe_unlinked": p["id"] in PEER_UNLINKED}
+                for p in PEERS.peers()]
+        have = {r["id"] for r in rows}
+        t = PEERS.now()
+        rows += [{"id": d["id"], "name": d["name"], "ip": d["ip"], "linked": False,
+                  "online": t - d["last"] <= PEER_ON_S, "trust": False, "maybe_unlinked": False}
+                 for d in PEERS.discovered() if d["id"] not in have]
+        return rows
+
+    def link(self, peer_id):
+        """Clic su Collega: l'indirizzo viene dalla ricerca in rete."""
+        ip = port = None
+        for d in PEERS.discovered():
+            if d["id"] == peer_id:
+                ip, port = d["ip"], d["port"]
+        return pair_start(peer_id, ip, port)
+
+    def pair_state(self):
+        """None | {"locked": istante} | stato del tentativo (vedi peers.Pairing.state)."""
+        if PAIR is None:
+            return None
+        lk = PAIR.locked()
+        return {"locked": lk} if lk else PAIR.state()
+
+    def pair_approve(self):
+        return pair_approve()
+
+    def pair_refuse(self):
+        return pair_refuse()
+
+    def pair_resume(self):
+        PAIR.resume()
+
+    def unlink(self, peer_id):
+        return peer_unlink(peer_id)
+
+    def set_trust(self, peer_id, on):
+        return PEERS.set_trust(peer_id, bool(on))
+
+    def schema_data(self):
+        """Per lo Schema della finestra: {"me": {"name"}, "pcs": [{"id","name","online","checking"}],
+        "devices": [{"name",
+        "where": id del PC | "me", "also": [PC dove e' anche approvato], "state": active|idle|pending, "mine",
+        "id" (solo se mine)}]}. Nessuna rete qui: legge quello che il thread dello Schema ha raccolto.
+        where = il PC dove e' stato attivo per ultimo, se attivo da qualche parte; altrimenti la sua casa."""
+        now = time.time()
+        if now - _SCHEMA["want"] > SCHEMA_WANT_S:      # di nuovo guardato dopo una pausa: giro subito
+            _SCHEMA["since"] = now
+            _SCHEMA_WAKE.set()
+        _SCHEMA["want"] = now
+        _schema_start()
+        out = {"me": {"name": (peers.safe_name(ME["name"]) if ME else "") or "PC"}, "pcs": [], "devices": []}
+        mine = []
+        if DEVICES is not None:
+            mine = [dict(p, pend=True, act=False) for p in DEVICES.pending()]
+            mine += [dict(d, pend=False, act=now - (d["last"] or 0) < PEER_ACTIVE_S)
+                     for d in sorted(DEVICES.approved(), key=lambda d: -(d["last"] or 0))]
+        info = {d["id"]: {"act": {"me": d["last"]} if d["act"] else {}, "appr": [] if d["pend"] else ["me"]}
+                for d in mine}
+        others = []
+        if PEERS is not None:
+            with _SCHEMA_LOCK:
+                cache, last = dict(SCHEMA_CACHE), dict(SCHEMA_LAST)
+            for p in PEERS.peers():
+                pid, c = p["id"], cache.get(p["id"])
+                checking = c is None or c[0] < _SCHEMA["since"]       # nessun giro da quando lo si guarda
+                online = bool(not checking and c[1] is not None and now - c[0] <= SCHEMA_STALE_S)
+                out["pcs"].append({"id": pid, "name": peers.safe_name(p["name"]) or "PC", "online": online,
+                                   "checking": checking})
+                st, full = (c[1] if online else last.get(pid)), PEERS.get(pid)
+                if not st or not full:
+                    continue
+                rev = {ref: i for i, ref in match_devices(mine, st["devices"], full["key"], pid).items()}
+                for x in st["devices"]:
+                    i = rev.get(x["ref"])
+                    if i is not None:          # lo stesso di uno dei nostri: niente doppione
+                        if not x["pending"]:
+                            info[i]["appr"].append(pid)
+                            if online and x["active"]:
+                                info[i]["act"][pid] = x["last"]
+                        continue
+                    state = "pending" if x["pending"] else ("active" if online and x["active"] else "idle")
+                    others.append({"name": x["name"], "where": pid, "also": [], "state": state, "mine": False})
+        for d in mine:
+            i = info[d["id"]]
+            where = max(i["act"], key=lambda k: i["act"][k]) if i["act"] else "me"
+            state = "pending" if d["pend"] else ("active" if i["act"] else "idle")
+            out["devices"].append({"name": peers.safe_name(d["name"]) or "Dispositivo", "where": where,
+                                   "also": [x for x in i["appr"] if x != where], "state": state, "mine": True,
+                                   "id": d["id"]})
+        out["devices"] += others
+        return out
 
     def make_tray(self, on_open, on_restart, on_quit, on_tablet=None):
         global _TRAY
@@ -4813,6 +5783,9 @@ def serve_loop(flags):
                     print("[%s] TabDeck in ascolto su %s:%d" % (time.strftime("%H:%M:%S"), host, PORT))   # niente token nel registro
             if host is not None:
                 STATUS.update(state="listening", ip=host, port=PORT)
+                if not FIREWALL["started"]:
+                    FIREWALL["started"] = True
+                    firewall_recheck()           # una volta all'avvio, poi su richiesta ("Ricontrolla")
             # apertura automatica: quando il tablet si collega (cavo USB) o quando cambia l'indirizzo del PC
             if adb and host is not None:
                 devs = adb_devices(adb)
@@ -4830,6 +5803,10 @@ def serve_loop(flags):
                 STATUS["adb"] = sorted(devs)
             if DEVICES is not None:
                 DEVICES.flush()          # "visto alle" sul disco al massimo ogni 60 s
+            try:
+                peer_tick(host)          # abbinamento che scade, ricerca degli altri PC (in un thread)
+            except Exception as e:
+                print("[%s] altri PC: %s" % (time.strftime("%H:%M:%S"), type(e).__name__))
             _STOP.wait(3)
     except KeyboardInterrupt:
         pass

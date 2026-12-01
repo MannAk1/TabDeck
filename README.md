@@ -24,8 +24,9 @@ trovi il riepilogo. I passi:
 - controlla Python e, se manca, propone di installarlo (Python 3.12 ufficiale, con winget);
 - chiede conferma della **rete di casa**: TabDeck ascolterà solo lì, non sui Wi-Fi di bar o alberghi;
 - se Windows considera la rete di casa "pubblica", propone di renderla "privata";
-- crea la regola del **firewall** (porta 8765, solo dalla rete di casa, solo su reti private): Windows
-  chiede il permesso di amministratore una volta sola;
+- crea la regola del **firewall** (porta 8765, solo dalla rete di casa, solo su reti private, solo per il Python
+  di TabDeck: `pythonw.exe` e, con una seconda regola "console", `python.exe` di `tabdeck.bat`): Windows chiede il
+  permesso di amministratore una volta sola;
 - propone l'**avvio automatico** con Windows;
 - avvia TabDeck e apre sul PC la pagina con il **codice QR**.
 
@@ -41,7 +42,8 @@ Doppio clic sull'icona **TabDeck** (Desktop o menu Start): si apre la finestra d
 averlo sempre a portata, nel browser che si è aperto: menu ⋮ (o Condividi su iPhone) → **Aggiungi a schermata Home**.
 
 Sul telefono: le **finestre aperte** del PC sono nella fascia a destra (tocco = la porta davanti; la freccia in alto
-mostra i titoli). In basso a destra: **Home**, **Audio**, **Touchpad** e ⚙ impostazioni. Per le altre sezioni
+mostra i titoli). In basso a destra: **Home**, **Audio**, **Touchpad**, **PC** (compare solo se hai collegato un altro PC, vedi sotto)
+e ⚙ impostazioni. Per le altre sezioni
 (YouTube, Discord, Monitor, Helldivers 2, Tutte) tocca Home quando sei già in Home, oppure appoggia il dito su Home
 e fai scivolare verso la sezione: si apre un menu a ventaglio. I pulsanti di Generale si
 scelgono e si riordinano (trascinandoli) da ⚙ → **Pulsanti**; lo schermo intero si toglie da ⚙ → **Aspetto**.
@@ -62,6 +64,57 @@ Apri sul tablet / Riavvia / Esci). All'accensione del PC parte già nascosto, so
 installazioni nuove) un telefono nuovo mostra un codice di 4 cifre e la finestra sul PC lo stesso codice:
 premi **Approva**. Il QR contiene la chiave di accesso: tienilo per te. Se il link finisce in giro, **Nuovo link**
 lo invalida (i dispositivi già approvati restano collegati).
+
+## Usare TabDeck su più PC
+
+Se hai due computer (es. PC e portatile) sulla stessa rete, o sullo stesso hotspot del telefono, puoi installare
+TabDeck su entrambi e **scegliere dal telefono o dal tablet quale PC comandare**, senza tenere due app aperte.
+Ogni PC resta indipendente (suoi pulsanti, sue impostazioni, suo QR): quando passi da uno all'altro l'altro PC si apre
+dentro la stessa pagina, con la stessa sezione e le stesse opzioni del dispositivo (tastiera, touchpad...).
+
+**Collegare due PC** (una volta sola; serve TabDeck aggiornato su tutti e due, accesi sulla stessa rete):
+
+1. Nella finestra di TabDeck (tienila aperta), colonna **Altri PC**, dopo qualche secondo compare l'altro PC.
+2. Premi **Collega** accanto al suo nome, **su tutti e due i PC** (entro 2 minuti).
+3. Su entrambi compare lo stesso **codice di 6 cifre**. Se i due codici sono uguali premi **Approva** su tutti e due;
+   se sono diversi, o l'altro PC non mostra nessun codice, premi **Rifiuta**. Questo confronto è la tua
+   protezione contro qualcuno che si metta in mezzo: non saltarlo.
+4. Dopo 3 tentativi falliti in 10 minuti i collegamenti si sospendono per 30 minuti (**Riprendi** nella finestra).
+
+**Cambiare PC**: sul telefono compare un quadrato **PC** con l'iniziale del PC attuale (e sul tablet il nome
+accanto alla batteria). Un tocco apre l'elenco: pallino verde = raggiungibile, grigio = spento; tocca l'altro PC e
+in un paio di secondi sei lì, senza lasciare la pagina (lo schermo intero e l'app sulla Home restano). Se non
+risponde vedi "*nome* non risponde" e resti dove sei. L'icona sulla Home resta legata al PC da cui l'hai creata.
+Il nome di questo PC si cambia con **Rinomina** nella finestra.
+
+**Primo arrivo**: la prima volta che un dispositivo arriva su un PC deve essere approvato lì, con il codice di 4 cifre
+e **Approva** nella finestra, come un telefono nuovo; poi viene ricordato e i passaggi successivi sono immediati.
+Per ogni PC collegato c'è la casella **Accetta i dispositivi approvati da questo PC** (spenta di partenza): se la accendi,
+i dispositivi già approvati sull'altro PC entrano senza codice. Accendila solo per PC tuoi. Con la casella spenta il
+dispositivo in arrivo aspetta l'approvazione anche se "Richiedi approvazione" è spento.
+
+**Schema**: nel pannello Dispositivi, **Elenco | Schema** mostra una casella per ogni PC e sotto ognuna i dispositivi che
+lo stanno usando (verde = attivo da meno di 10 secondi, grigio = inattivo, giallo = in attesa); una linea tratteggiata
+dice che il dispositivo è approvato anche sull'altro PC. Un PC spento ha la casella grigia con "non raggiungibile" e
+la linea del collegamento rossa. Cliccando un
+dispositivo di questo PC trovi Approva / Rinomina / Rimuovi; quelli degli altri PC si gestiscono da quel PC.
+
+**Scollegare**: **Scollega** su uno dei due PC toglie il collegamento e lo comunica all'altro. Se l'altro era spento,
+alla prima volta che prova a contattarlo (Schema o cambio PC) mostra "L'altro PC non riconosce più questo
+collegamento": premi Scollega anche lì. I dispositivi
+già arrivati restano finché non li togli.
+
+**Firewall**: TabDeck controlla (solo in lettura, non cambia mai nulla da solo) la regola del firewall di Windows. Se
+manca, è troppo larga o punta a un altro Python, nella finestra compare un avviso con **Copia comando (da eseguire
+come amministratore)**: apri PowerShell come amministratore, incolla (clic destro), Invio, poi **Ricontrolla**. Il
+comando sostituisce le regole di TabDeck con due (una per `pythonw.exe`, una "console" per `python.exe`, usato da
+`tabdeck.bat`): porta 8765, solo la rete dell'hotspot, solo il Python di TabDeck. Va fatto su ogni PC (anche sul PC "vecchio", che ha ancora la regola per un solo indirizzo).
+
+**Limite da sapere**: TabDeck parla in HTTP semplice, senza cifratura. Chi conosce la password del tuo hotspot e sa
+catturare il traffico potrebbe leggere ciò che passa tra telefono e PC. Il collegamento tra PC non peggiora le cose
+(le chiavi e gli ID dei dispositivi non viaggiano mai tra i PC, i passaggi valgono una volta e 30 secondi, i
+messaggi tra PC sono firmati), ma non le risolve. Consiglio: una **password lunga** per l'hotspot e, se tutti i tuoi
+dispositivi lo reggono, **WPA3** (su iPhone: Impostazioni → Hotspot personale, spegni "Massimizza compatibilità").
 
 ## Aggiornare
 
@@ -115,15 +168,17 @@ Se avevi installato dallo zip: doppio clic su `disinstalla.bat`, poi cancella la
 - **"403 Forbidden"**: questo browser non è collegato. Riapri la pagina del QR sul PC e inquadralo di nuovo.
 - **La finestra di TabDeck dice "rete non consentita"**: il PC è su una rete diversa da quella scelta
   durante l'installazione. Rilancia `installa.bat` dalla rete di casa.
+- **"Nome non risponde" quando cambi PC, o l'altro PC non compare in Altri PC**: l'altro PC è acceso, con TabDeck
+  aperto e sulla stessa rete? Controlla l'avviso del firewall nella finestra di tutti e due (vedi sopra).
 
 ## Cartelle
 
 | Percorso | Contenuto |
 |---|---|
-| `tabdeck.py`, `tdqr.py`, `updater.py` | il programma (solo libreria standard di Python) |
+| `tabdeck.py`, `peers.py`, `firewall.py`, `tdqr.py`, `updater.py` | il programma (solo libreria standard di Python) |
 | `web/` | la pagina mostrata sul telefono |
 | `installa.ps1` + `.bat`, `apri.ps1` | configurazione e disinstallazione guidate, icona "TabDeck" |
-| `data/` | **tue impostazioni e chiavi** (token, rete, Discord): mai condividerla, mai toccata dagli aggiornamenti |
+| `data/` | **tue impostazioni e chiavi** (token, rete, Discord, chiavi dei PC collegati): mai condividerla, mai toccata dagli aggiornamenti |
 | `cache/`, `backup/` | file rigenerabili e copie delle versioni precedenti |
 | `docs/ARCHITETTURA.md` | come funziona, sicurezza, prestazioni |
 
