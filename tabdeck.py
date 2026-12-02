@@ -4769,14 +4769,23 @@ def _my_ip():
     return srv.server_address[0] if srv is not None else None
 
 
+# Beta spenta: con True i PC si cercano e si collegano anche su una rete di casa (/24, 253 indirizzi da cercare),
+# non solo sull'hotspot dell'iPhone. Non ancora provata dal vivo, per questo e' spenta (il codice resta).
+PEER_HOME_LAN = False
+
+
 def peer_network(my_ip):
     """Rete in cui si cercano e si accettano gli altri PC: quella del controllo del firewall (firewall.subnet_for:
-    /28 sull'hotspot 172.20.10.x, /24 altrove). None se l'indirizzo di questo PC non e' valido."""
+    /28 sull'hotspot 172.20.10.x, /24 altrove). Fuori dall'hotspot None finche' PEER_HOME_LAN e' spenta (127.x resta
+    per le prove). None anche se l'indirizzo di questo PC non e' valido."""
     sub = firewall.subnet_for(my_ip) if isinstance(my_ip, str) else None
     try:
-        return ipaddress.IPv4Network(sub) if sub else None
+        net = ipaddress.IPv4Network(sub) if sub else None
     except ValueError:
         return None
+    if net is not None and not PEER_HOME_LAN and not (net.subnet_of(firewall.HOTSPOT_NET) or net.is_loopback):
+        return None
+    return net
 
 
 def peer_net_ok(ip, my_ip=None):

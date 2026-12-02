@@ -309,7 +309,8 @@ La ricerca (sotto) non e' autenticata. Un PC collegato visto a un IP diverso da 
 (`PeerStore.seen`); l'indirizzo cambia (`confirm_ip`) solo dopo un `GET /peer/status` firmato verso quel candidato la cui risposta
 e' firmata dal PC giusto (`verify_candidate`). Chi risponde a `/hello` con l'ID di un PC collegato non puo' spostare i passaggi.
 Si chiamano solo indirizzi dentro la rete di questo PC, scritti in forma normale (`peer_net_ok`). La rete e' quella del controllo del
-firewall (`firewall.subnet_for`, via `peer_network`): /28 sull'hotspot (172.20.10.x), /24 altrove. Le rotte `/peer/*` accettano comunque
+firewall (`firewall.subnet_for`, via `peer_network`): /28 sull'hotspot (172.20.10.x), /24 altrove. La /24 e' una beta spenta
+(`PEER_HOME_LAN = False`, non ancora provata dal vivo): finche' e' spenta, fuori dall'hotspot non si cerca e non si collega nessun PC. Le rotte `/peer/*` accettano comunque
 solo chi passa `peer_ip_ok` (`ALLOWED_NETS`).
 
 ### Ricerca in rete (nessuna porta nuova)

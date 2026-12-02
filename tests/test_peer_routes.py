@@ -407,7 +407,20 @@ class PeerRoutesTest(unittest.TestCase):
             http.client.HTTPConnection = orig
         self.assertEqual(calls, [])
 
+    def test_home_lan_is_off_by_default(self):
+        self.assertFalse(tabdeck.PEER_HOME_LAN)
+        self.assertIsNone(tabdeck.peer_network("192.168.1.10"))
+        self.assertFalse(tabdeck.peer_net_ok("192.168.1.50", "192.168.1.10"))
+        tabdeck.PEER_HTTP = lambda *a, **k: self.fail("nessuna richiesta")
+        self.assertEqual(tabdeck.probe_subnet("192.168.1.10"), [])
+        self.assertTrue(tabdeck.peer_net_ok("172.20.10.3", "172.20.10.2"))      # hotspot: come sempre
+
+    def _home_lan_on(self):
+        tabdeck.PEER_HOME_LAN = True
+        self.addCleanup(setattr, tabdeck, "PEER_HOME_LAN", False)
+
     def test_peer_net_ok_follows_the_firewall_subnet(self):
+        self._home_lan_on()
         # rete di casa (/24): l'altro PC puo' stare ovunque nella /24 di questo
         self.assertTrue(tabdeck.peer_net_ok("192.168.1.50", "192.168.1.10"))
         self.assertTrue(tabdeck.peer_net_ok("192.168.1.250", "192.168.1.10"))
@@ -423,6 +436,7 @@ class PeerRoutesTest(unittest.TestCase):
         self.assertFalse(tabdeck.peer_net_ok("172.20.10.3", "::1"))
 
     def test_peer_http_target_check_uses_the_same_network(self):
+        self._home_lan_on()
         orig, calls = tabdeck._my_ip, []
         tabdeck._my_ip = lambda: "192.168.1.10"
         orig_conn = http.client.HTTPConnection
@@ -442,6 +456,7 @@ class PeerRoutesTest(unittest.TestCase):
             http.client.HTTPConnection = orig_conn
 
     def test_probe_subnet_home_network(self):
+        self._home_lan_on()
         asked, active, peak, lock = [], [0], [0], threading.Lock()
 
         def fake(ip, port, method, path, body=None, key=None, peer_id=None, timeout=None, me_id=None):
